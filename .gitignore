@@ -5,6 +5,7 @@ dist/
 # Los .spec del proyecto sí se versionan para reproducir el build
 !ETIQUETAS GA.spec
 !Generador Etiquetas Gran Almacen.spec
+!Actualizador ETIQUETAS GA.spec
 
 # Configuracion local
 config.json
