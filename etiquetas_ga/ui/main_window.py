@@ -1,0 +1,1580 @@
+"""Ventana principal de la aplicación."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from PyQt6.QtCore import Qt, QThread, QTimer
+from PyQt6.QtGui import QAction, QIcon, QKeySequence
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QRadioButton,
+    QSpinBox,
+    QSplitter,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import cargar_cfg, es_frozen, guardar_cfg, resolver_ruta
+from ..constants import VERSION
+from ..core.models import Etiqueta
+from ..core.series import serie_desde_parametros
+from ..core.version import es_mas_nueva, normalizar_version
+from ..services import excel as excel_service
+from ..services.odoo import LineaRecepcion, Recepcion
+from ..services.pdf import generar_pdf
+from ..services.printing import (
+    abrir_pdf,
+    get_default_printer,
+    get_printers,
+    imprimir_pdf_windows,
+)
+from ..services.secure_store import desproteger, proteger
+from .odoo_dialog import OdooConfigDialog
+from .preview import EtiquetaPreview
+from .splash import SplashScreen
+from .workers import (
+    CheckUpdateWorker,
+    DescargaWorker,
+    OdooLineasWorker,
+    OdooRecepcionesWorker,
+)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg = cargar_cfg()
+        self.setWindowTitle("Generador Etiquetas GA")
+        self.setWindowIcon(QIcon(resolver_ruta("icono.ico")))
+        self.setMinimumSize(950, 680)
+        self.setObjectName("root")
+
+        self.excel_path = ""
+        self.excel_data: list[Etiqueta] = []
+
+        self.odoo_cfg: dict = {}
+        self._odoo_pwd_sesion = ""
+        self._odoo_recepciones: list[Recepcion] = []
+        self._recepcion_actual: Recepcion | None = None
+        self._odoo_lineas: list[LineaRecepcion] = []
+        self._odoo_loading = False
+        self._odoo_actualizando = False
+        self._odoo_thread: QThread | None = None
+        self._odoo_worker = None
+        self._carga: SplashScreen | None = None
+
+        self._build_ui()
+        self._cargar_cfg_ui()
+        self._actualizar_preview()
+        QTimer.singleShot(2500, self._comprobar_actualizacion)
+
+    # ── Construcción de la interfaz ───────────────────────────────────────────
+    def _build_ui(self):
+        central = QWidget()
+        central.setObjectName("root")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 10)
+
+        root.addWidget(self._header())
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(8)
+        self.splitter = splitter
+
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setSpacing(10)
+        lv.setContentsMargins(0, 0, 4, 0)
+
+        self.grp_modo = self._modo_group()
+        lv.addWidget(self.grp_modo)
+        # Paneles de entrada
+        self.grp_manual = self._input_manual_group()
+        self.grp_serie = self._input_serie_group()
+        self.grp_excel = self._input_excel_group()
+        self.grp_odoo = self._input_odoo_group()
+
+        lv.addWidget(self.grp_manual, 1)
+        lv.addWidget(self.grp_serie, 1)
+        lv.addWidget(self.grp_excel, 1)
+        lv.addWidget(self.grp_odoo, 1)
+
+        self.grp_opciones = self._opciones_group()
+        lv.addWidget(self.grp_opciones)
+        lv.addWidget(self._botones_frame())
+
+        self.panel_derecho = QWidget()
+        rv = QVBoxLayout(self.panel_derecho)
+        rv.setSpacing(10)
+        rv.setContentsMargins(4, 0, 0, 0)
+        self.grp_preview = self._preview_group()
+        rv.addWidget(self.grp_preview)
+
+        splitter.addWidget(left)
+        splitter.addWidget(self.panel_derecho)
+        splitter.setSizes([600, 320])
+        root.addWidget(splitter, 1)
+
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("Listo.")
+
+        self._crear_menu_ver()
+
+    def _crear_menu_ver(self) -> None:
+        """Menú para ocultar o mostrar las secciones de la ventana."""
+        self._splitter_sizes = [600, 320]
+        menu = self.menuBar().addMenu("&Ver")
+
+        self.act_preview = QAction("Vista previa", self)
+        self.act_preview.setCheckable(True)
+        self.act_preview.setChecked(True)
+        self.act_preview.setShortcut(QKeySequence("Ctrl+1"))
+        self.act_preview.toggled.connect(self._on_ver_cambiado)
+        menu.addAction(self.act_preview)
+
+        self.act_opciones = QAction("Opciones de impresión", self)
+        self.act_opciones.setCheckable(True)
+        self.act_opciones.setChecked(True)
+        self.act_opciones.setShortcut(QKeySequence("Ctrl+2"))
+        self.act_opciones.toggled.connect(self._on_ver_cambiado)
+        menu.addAction(self.act_opciones)
+
+        menu.addSeparator()
+        act_todo = QAction("Mostrar todo", self)
+        act_todo.setShortcut(QKeySequence("Ctrl+0"))
+        act_todo.triggered.connect(self._mostrar_todo)
+        menu.addAction(act_todo)
+
+        self.act_configurar = QAction("⚙  Configurar", self)
+        self.act_configurar.triggered.connect(self._configurar_odoo)
+        self.menuBar().addAction(self.act_configurar)
+
+    def _on_ver_cambiado(self, *_args) -> None:
+        self._aplicar_visibilidad()
+        self._guardar_cfg()
+
+    def _mostrar_todo(self) -> None:
+        for accion in (self.act_preview, self.act_opciones):
+            accion.blockSignals(True)
+            accion.setChecked(True)
+            accion.blockSignals(False)
+        self._aplicar_visibilidad()
+        self._guardar_cfg()
+
+    def _aplicar_visibilidad(self) -> None:
+        self._actualizar_panel_activo()
+
+        mostrar_preview = self.act_preview.isChecked()
+        if not mostrar_preview and not self.panel_derecho.isHidden():
+            tamanos = self.splitter.sizes()
+            if tamanos and tamanos[-1] > 0:
+                self._splitter_sizes = tamanos
+        self.panel_derecho.setVisible(mostrar_preview)
+        if mostrar_preview:
+            self.splitter.setSizes(self._splitter_sizes or [600, 320])
+
+        self.grp_opciones.setVisible(self.act_opciones.isChecked())
+
+    def _actualizar_panel_activo(self) -> None:
+        """Muestra solo el panel de entrada del modo seleccionado."""
+        paneles = {
+            "manual": self.grp_manual,
+            "serie": self.grp_serie,
+            "excel": self.grp_excel,
+            "odoo": self.grp_odoo,
+        }
+        for panel in paneles.values():
+            panel.hide()
+        if self.rb_serie.isChecked():
+            activo = "serie"
+        elif self.rb_excel.isChecked():
+            activo = "excel"
+        elif self.rb_odoo.isChecked():
+            activo = "odoo"
+        else:
+            activo = "manual"
+        paneles[activo].show()
+
+    def _header(self):
+        frm = QFrame()
+        frm.setStyleSheet("background: #F6A23B; border-radius: 7px;")
+        hl = QHBoxLayout(frm)
+        hl.setContentsMargins(16, 10, 16, 10)
+        title = QLabel("GRAN ALMACÉN ETIQUETAS                   by Lacho")
+        title.setStyleSheet(
+            "color:#fff; font-size:15px; font-weight:700; background:transparent;"
+        )
+        size_lbl = QLabel(f"51.20 × 25.00 mm  |  EVA58  |  v{VERSION}")
+        size_lbl.setStyleSheet(
+            "color:#FFFFFF; font-size:11px; background:transparent;"
+        )
+        self.btn_update_hdr = QPushButton("Actualizar")
+        self.btn_update_hdr.setObjectName("secondary")
+        self.btn_update_hdr.setStyleSheet(
+            "QPushButton { background:#FFFFFF; color:#F08800; border:none; border-radius:4px; "
+            "font-size:11px; font-weight:700; padding:4px 10px; } "
+            "QPushButton:hover { background:#FFF3E0; }"
+        )
+        self.btn_update_hdr.setVisible(False)
+        self.btn_update_hdr.clicked.connect(self._actualizar_desde_header)
+        hl.addWidget(title)
+        hl.addStretch()
+        hl.addWidget(size_lbl)
+        hl.addWidget(self.btn_update_hdr)
+        return frm
+
+    def _modo_group(self):
+        grp = QGroupBox("Modo de entrada")
+        hl = QHBoxLayout(grp)
+        hl.setSpacing(20)
+        self.rb_manual = QRadioButton("Manual")
+        self.rb_serie = QRadioButton("Serie")
+        self.rb_excel = QRadioButton("Desde Excel")
+        self.rb_odoo = QRadioButton("Odoo")
+        self.btn_grp = QButtonGroup()
+        self.btn_grp.addButton(self.rb_manual, 0)
+        self.btn_grp.addButton(self.rb_serie, 1)
+        self.btn_grp.addButton(self.rb_excel, 2)
+        self.btn_grp.addButton(self.rb_odoo, 3)
+
+        self.rb_manual.setChecked(True)
+        self.btn_grp.buttonClicked.connect(self._on_modo)
+
+        hl.addWidget(self.rb_manual)
+        hl.addWidget(self.rb_serie)
+        hl.addWidget(self.rb_excel)
+        hl.addWidget(self.rb_odoo)
+        hl.addStretch()
+        return grp
+
+    def _input_manual_group(self):
+        grp = QGroupBox("Etiquetas Manuales")
+        vl = QVBoxLayout(grp)
+        self.table_manual = QTableWidget(1, 3)
+        self.table_manual.setHorizontalHeaderLabels(
+            ["Descripción", "Código", "Precio"]
+        )
+        self.table_manual.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.Stretch
+        )
+        self.table_manual.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        self.table_manual.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table_manual.itemChanged.connect(self._actualizar_preview)
+
+        btn_hl = QHBoxLayout()
+        btn_add = QPushButton("+ Fila")
+        btn_add.setObjectName("secondary")
+        btn_add.clicked.connect(
+            lambda: self.table_manual.insertRow(self.table_manual.rowCount())
+        )
+        btn_rm = QPushButton("- Fila")
+        btn_rm.setObjectName("secondary")
+        btn_rm.clicked.connect(
+            lambda: self.table_manual.removeRow(self.table_manual.currentRow())
+            if self.table_manual.rowCount() > 1
+            else None
+        )
+        btn_hl.addWidget(btn_add)
+        btn_hl.addWidget(btn_rm)
+        btn_hl.addStretch()
+
+        vl.addWidget(self.table_manual)
+        vl.addLayout(btn_hl)
+        return grp
+
+    def _input_serie_group(self):
+        grp = QGroupBox("Parámetros de serie")
+        grid = QGridLayout(grp)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+
+        campos = [
+            ("Prefijo:", "pref", 0, 0),
+            ("N2 inicio:", "n2i", 0, 2),
+            ("N2 fin:", "n2f", 0, 4),
+            ("N3 inicio:", "n3i", 1, 0),
+            ("N3 fin:", "n3f", 1, 2),
+            ("N4 inicio:", "n4i", 1, 4),
+            ("N4 fin:", "n4f", 1, 6),
+        ]
+        self._serie_vars = {}
+        for lbl_txt, key, row, col in campos:
+            grid.addWidget(QLabel(lbl_txt), row, col)
+            le = QLineEdit()
+            le.setFixedWidth(50)
+            le.textChanged.connect(self._actualizar_preview)
+            self._serie_vars[key] = le
+            grid.addWidget(le, row, col + 1)
+
+        btn_regen = QPushButton("↻ Regenerar")
+        btn_regen.setObjectName("secondary")
+        btn_regen.clicked.connect(self._actualizar_preview)
+        grid.addWidget(btn_regen, 2, 0, 1, 4)
+        grp.hide()
+        return grp
+
+    def _input_excel_group(self):
+        grp = QGroupBox("Carga desde Excel")
+        vl = QVBoxLayout(grp)
+
+        hl = QHBoxLayout()
+        self.btn_excel = QPushButton("📁 Seleccionar Archivo")
+        self.btn_excel.setObjectName("secondary")
+        self.btn_excel.clicked.connect(self._cargar_excel)
+
+        self.lbl_excel_path = QLabel("Ningún archivo seleccionado")
+        self.lbl_excel_path.setWordWrap(True)
+
+        hl.addWidget(self.btn_excel)
+        hl.addWidget(self.lbl_excel_path, 1)
+        vl.addLayout(hl)
+
+        # Controles de mapeo de columnas
+        self.frm_mapping = QFrame()
+        gl = QGridLayout(self.frm_mapping)
+        gl.setContentsMargins(0, 5, 0, 0)
+
+        gl.addWidget(QLabel("Col. Descripción:"), 0, 0)
+        self.cb_col_desc = QComboBox()
+        self.cb_col_desc.currentIndexChanged.connect(self._procesar_datos_excel)
+        gl.addWidget(self.cb_col_desc, 0, 1)
+
+        gl.addWidget(QLabel("Col. Código:"), 1, 0)
+        self.cb_col_cod = QComboBox()
+        self.cb_col_cod.currentIndexChanged.connect(self._procesar_datos_excel)
+        gl.addWidget(self.cb_col_cod, 1, 1)
+
+        gl.addWidget(QLabel("Col. Precio:"), 2, 0)
+        self.cb_col_precio = QComboBox()
+        self.cb_col_precio.currentIndexChanged.connect(self._procesar_datos_excel)
+        gl.addWidget(self.cb_col_precio, 2, 1)
+
+        gl.addWidget(QLabel("Col. Cantidad:"), 3, 0)
+        self.cb_col_cantidad = QComboBox()
+        self.cb_col_cantidad.setToolTip(
+            "Nº de etiquetas a imprimir para cada fila (si está vacío o no se selecciona, se imprime 1)."
+        )
+        self.cb_col_cantidad.currentIndexChanged.connect(
+            self._procesar_datos_excel
+        )
+        gl.addWidget(self.cb_col_cantidad, 3, 1)
+
+        self.frm_mapping.setEnabled(False)
+        vl.addWidget(self.frm_mapping)
+
+        vl.addStretch()
+        grp.hide()
+        return grp
+
+    def _input_odoo_group(self):
+        grp = QGroupBox("Recepciones de Odoo")
+        vl = QVBoxLayout(grp)
+
+        # ── Estado de la conexión ─────────────────────────────────────────────
+        self.lbl_odoo_estado = QLabel("Odoo no configurado")
+        self.lbl_odoo_estado.setWordWrap(True)
+        self.lbl_odoo_estado.setStyleSheet("color:#666; font-size:11px;")
+        vl.addWidget(self.lbl_odoo_estado)
+
+        # ── Búsqueda por nº de factura del proveedor ──────────────────────────
+        hl_busqueda = QHBoxLayout()
+        self.ed_odoo_busqueda = QLineEdit()
+        self.ed_odoo_busqueda.setClearButtonEnabled(True)
+        self.ed_odoo_busqueda.setPlaceholderText(
+            "Buscar por nº de factura del proveedor (o recepción / origen / proveedor)"
+        )
+        self.ed_odoo_busqueda.returnPressed.connect(self._cargar_recepciones)
+
+        self.btn_odoo_buscar = QPushButton("🔎  Buscar")
+        self.btn_odoo_buscar.setObjectName("secondary")
+        self.btn_odoo_buscar.clicked.connect(self._cargar_recepciones)
+
+        hl_busqueda.addWidget(self.ed_odoo_busqueda, 1)
+        hl_busqueda.addWidget(self.btn_odoo_buscar)
+        vl.addLayout(hl_busqueda)
+
+        # ── Tabla de líneas (producto, código, ubicación, recibido, etiquetas)
+        self.tabla_odoo = QTableWidget(0, 6)
+        self.tabla_odoo.setHorizontalHeaderLabels(
+            ["", "Producto", "Código", "Ubicación", "Recibido", "Etiquetas"]
+        )
+        self.tabla_odoo.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.tabla_odoo.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        cabecera = self.tabla_odoo.horizontalHeader()
+        cabecera.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        cabecera.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        cabecera.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        cabecera.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        cabecera.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        cabecera.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabla_odoo.itemChanged.connect(self._on_item_odoo_cambiado)
+        vl.addWidget(self.tabla_odoo, 1)
+
+        # ── Botones de selección masiva + resumen ─────────────────────────────
+        hl_btn = QHBoxLayout()
+        btn_todo = QPushButton("Marcar todas")
+        btn_todo.setObjectName("secondary")
+        btn_todo.clicked.connect(lambda: self._marcar_todo_odoo(True))
+        btn_nada = QPushButton("Desmarcar todas")
+        btn_nada.setObjectName("secondary")
+        btn_nada.clicked.connect(lambda: self._marcar_todo_odoo(False))
+
+        self.lbl_odoo_resumen = QLabel("")
+        self.lbl_odoo_resumen.setStyleSheet("color:#888; font-size:11px;")
+
+        hl_btn.addWidget(btn_todo)
+        hl_btn.addWidget(btn_nada)
+        hl_btn.addStretch()
+        hl_btn.addWidget(self.lbl_odoo_resumen)
+        vl.addLayout(hl_btn)
+
+        grp.hide()
+        return grp
+
+    def _opciones_group(self):
+        grp = QGroupBox("Opciones e Impresión")
+        gl = QGridLayout(grp)
+        gl.setHorizontalSpacing(12)
+        gl.setVerticalSpacing(6)
+
+        # Opciones de visibilidad
+        self.chk_desc = QCheckBox("Imprimir Descripción")
+        self.chk_cod = QCheckBox("Imprimir Código")
+        self.chk_precio = QCheckBox("Imprimir Precio")
+        self.chk_ubicacion = QCheckBox("Imprimir Ubicación")
+        self.chk_desc.stateChanged.connect(self._actualizar_preview)
+        self.chk_cod.stateChanged.connect(self._actualizar_preview)
+        self.chk_precio.stateChanged.connect(self._actualizar_preview)
+        self.chk_ubicacion.stateChanged.connect(self._actualizar_preview)
+
+        gl.addWidget(self.chk_desc, 0, 0)
+        gl.addWidget(self.chk_cod, 0, 1)
+        gl.addWidget(self.chk_precio, 0, 2)
+        gl.addWidget(self.chk_ubicacion, 0, 3)
+
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet("color:#eee")
+        gl.addWidget(line, 1, 0, 1, 6)
+
+        # Opciones de fuente
+        gl.addWidget(QLabel("Fuente:"), 2, 0)
+        self.cb_fuente = QComboBox()
+        self.cb_fuente.addItems(["Helvetica", "Arial", "Times", "Courier"])
+        self.cb_fuente.currentTextChanged.connect(self._actualizar_preview)
+        gl.addWidget(self.cb_fuente, 2, 1)
+
+        gl.addWidget(QLabel("Tam 1:"), 2, 2)
+        self.sb_tam1 = QSpinBox()
+        self.sb_tam1.setRange(5, 20)
+        self.sb_tam1.setValue(7)
+        self.sb_tam1.valueChanged.connect(self._actualizar_preview)
+        gl.addWidget(self.sb_tam1, 2, 3)
+
+        gl.addWidget(QLabel("Tam 2:"), 2, 4)
+        self.sb_tam2 = QSpinBox()
+        self.sb_tam2.setRange(6, 36)
+        self.sb_tam2.setValue(12)
+        self.sb_tam2.valueChanged.connect(self._actualizar_preview)
+        gl.addWidget(self.sb_tam2, 2, 5)
+
+        gl.addWidget(QLabel("Copias/etiqueta:"), 3, 0)
+        self.sb_copias = QSpinBox()
+        self.sb_copias.setRange(1, 99)
+        self.sb_copias.setValue(1)
+        self.sb_copias.valueChanged.connect(self._actualizar_preview)
+        gl.addWidget(self.sb_copias, 3, 1)
+
+        self.chk_abrir = QCheckBox("Abrir PDF")
+        self.chk_abrir.setChecked(True)
+        gl.addWidget(self.chk_abrir, 3, 2)
+
+        self.chk_update = QCheckBox("Buscar actualizaciones")
+        gl.addWidget(self.chk_update, 3, 3)
+
+        btn_upd = QPushButton("Buscar ahora")
+        btn_upd.setObjectName("secondary")
+        btn_upd.setToolTip("Comprobar si hay una versión más reciente en GitHub")
+        btn_upd.clicked.connect(lambda: self._comprobar_actualizacion(forzar=True))
+        gl.addWidget(btn_upd, 3, 4)
+
+        # ── Selector de impresora ──────────────────────────────────────────────
+        line2 = QFrame()
+        line2.setFrameShape(QFrame.Shape.HLine)
+        line2.setStyleSheet("color:#eee")
+        gl.addWidget(line2, 4, 0, 1, 6)
+
+        gl.addWidget(QLabel("🖨  Impresora:"), 5, 0)
+        self.cb_impresora = QComboBox()
+        self.cb_impresora.setMinimumWidth(260)
+        self.cb_impresora.setToolTip(
+            "Selecciona la impresora a usar. '(Predeterminada del sistema)' usa la impresora por defecto de Windows."
+        )
+        self._recargar_impresoras()
+        gl.addWidget(self.cb_impresora, 5, 1, 1, 4)
+
+        btn_refresh = QPushButton("↻")
+        btn_refresh.setObjectName("secondary")
+        btn_refresh.setFixedWidth(32)
+        btn_refresh.setToolTip("Actualizar lista de impresoras")
+        btn_refresh.clicked.connect(self._recargar_impresoras)
+        gl.addWidget(btn_refresh, 5, 5)
+
+        return grp
+
+    def _recargar_impresoras(self):
+        """Recarga la lista de impresoras disponibles en el sistema."""
+        combo = getattr(self, "cb_impresora", None)
+        if combo is None:
+            return
+
+        # La opción predeterminada se guarda con datos vacíos; el resto, con el
+        # nombre real de la impresora. Así no dependemos del texto mostrado.
+        seleccion = combo.currentData() if combo.count() else None
+        if seleccion is None:
+            seleccion = self.cfg.get("impresora", "")
+
+        printers = get_printers()
+        default_name = get_default_printer()
+
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            default_label = "(Predeterminada del sistema)"
+            if default_name:
+                default_label = f"(Predeterminada)  {default_name}"
+            combo.addItem(default_label, "")
+
+            nombres: list[str] = []
+            for printer in printers:
+                if printer and printer not in nombres:
+                    nombres.append(printer)
+                    combo.addItem(printer, printer)
+
+            # Si la predeterminada no aparece en la enumeración, la añadimos.
+            if default_name and default_name not in nombres:
+                combo.addItem(default_name, default_name)
+
+            idx = combo.findData(seleccion or "")
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+            if nombres:
+                combo.setToolTip(
+                    "Selecciona la impresora a usar. '(Predeterminada)' usa la "
+                    "impresora por defecto de Windows."
+                )
+            else:
+                combo.setToolTip(
+                    "No se encontraron impresoras instaladas en Windows. "
+                    "Pulsa el botón ↻ para volver a buscar."
+                )
+        finally:
+            combo.blockSignals(False)
+
+    def _botones_frame(self):
+        frm = QFrame()
+        hl = QHBoxLayout(frm)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+
+        self.lbl_count = QLabel("")
+        self.lbl_count.setStyleSheet("color:#888; font-size:11px;")
+
+        btn_pdf = QPushButton("Guardar PDF")
+        btn_pdf.setObjectName("primary")
+        btn_pdf.clicked.connect(self._accion_pdf)
+
+        btn_print = QPushButton("Imprimir")
+        btn_print.setObjectName("primary")
+        btn_print.setStyleSheet(
+            "QPushButton { background:#28A745; color:#fff; border:none; "
+            "border-radius:6px; font-size:13px; font-weight:700; padding:9px 20px; }"
+            "QPushButton:hover { background:#1E8035; }"
+        )
+        btn_print.clicked.connect(self._accion_imprimir)
+
+        btn_limpiar = QPushButton("Limpiar")
+        btn_limpiar.setObjectName("danger")
+        btn_limpiar.clicked.connect(self._limpiar)
+
+        hl.addWidget(btn_pdf)
+        hl.addWidget(btn_print)
+        hl.addWidget(btn_limpiar)
+        hl.addStretch()
+        hl.addWidget(self.lbl_count)
+        return frm
+
+    def _preview_group(self):
+        grp = QGroupBox("Vista previa")
+        vl = QVBoxLayout(grp)
+        vl.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        lbl = QLabel("Primera etiqueta de la lista:")
+        lbl.setStyleSheet("color:#888; font-size:11px;")
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vl.addWidget(lbl)
+
+        self.preview_widget = EtiquetaPreview()
+        vl.addWidget(self.preview_widget, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.lbl_recepcion_preview = QLabel("")
+        self.lbl_recepcion_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_recepcion_preview.setWordWrap(True)
+        self.lbl_recepcion_preview.setStyleSheet(
+            "color:#0D47A1; font-size:22px; font-weight:800; "
+            "background:transparent; margin-top:6px;"
+        )
+        self.lbl_recepcion_preview.hide()
+        vl.addWidget(self.lbl_recepcion_preview)
+
+        self.lbl_preview_txt = QLabel("")
+        self.lbl_preview_txt.setWordWrap(True)
+        self.lbl_preview_txt.setStyleSheet(
+            "background:#F0F4FF; border:1px solid #C8D8F8; border-radius:5px; "
+            "padding:6px; font-size:11px; color:#333;"
+        )
+        self.lbl_preview_txt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vl.addWidget(self.lbl_preview_txt)
+        vl.addStretch()
+        return grp
+
+    # ── Lógica ────────────────────────────────────────────────────────────────
+    def _on_modo(self):
+        self._actualizar_panel_activo()
+
+        if self.rb_odoo.isChecked():
+            self._actualizar_estado_odoo()
+
+        self._actualizar_preview()
+
+    def _get_flags(self) -> dict[str, bool]:
+        return {
+            "desc": self.chk_desc.isChecked(),
+            "cod": self.chk_cod.isChecked(),
+            "precio": self.chk_precio.isChecked(),
+            "ubicacion": self.chk_ubicacion.isChecked(),
+        }
+
+    def _get_etiquetas(self) -> list[Etiqueta]:
+        if self.rb_manual.isChecked():
+            resultado: list[Etiqueta] = []
+            for row in range(self.table_manual.rowCount()):
+                item_desc = self.table_manual.item(row, 0)
+                item_cod = self.table_manual.item(row, 1)
+                item_precio = self.table_manual.item(row, 2)
+                descripcion = item_desc.text() if item_desc else ""
+                codigo = item_cod.text() if item_cod else ""
+                precio = item_precio.text() if item_precio else ""
+                if descripcion or codigo or precio:
+                    resultado.append(
+                        Etiqueta(
+                            descripcion=descripcion,
+                            codigo=codigo,
+                            precio=precio,
+                        )
+                    )
+            return resultado
+        if self.rb_serie.isChecked():
+            return self._calcular_serie()
+        if self.rb_odoo.isChecked():
+            return self._etiquetas_odoo()
+
+        resultado = []
+        for etiqueta in self.excel_data:
+            resultado.extend(etiqueta.expandir())
+        return resultado
+
+    def _calcular_serie(self) -> list[Etiqueta]:
+        return serie_desde_parametros(
+            {key: campo.text() for key, campo in self._serie_vars.items()}
+        )
+
+    def _cargar_excel(self):
+        ruta, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar archivo Excel", "", "Excel (*.xlsx *.xls)"
+        )
+        if not ruta:
+            return
+
+        try:
+            self.status_bar.showMessage("Leyendo cabeceras de Excel...")
+            QApplication.processEvents()
+
+            self.excel_wb = excel_service.cargar_libro(ruta)
+            self.excel_ws = self.excel_wb.active
+            self.excel_headers = excel_service.leer_cabeceras(self.excel_ws)
+
+            combos = (
+                self.cb_col_desc,
+                self.cb_col_cod,
+                self.cb_col_precio,
+                self.cb_col_cantidad,
+            )
+            for combo in combos:
+                combo.blockSignals(True)
+
+            for combo in combos:
+                combo.clear()
+                combo.addItem("-- Ninguna --")
+                combo.addItems(self.excel_headers)
+
+            deteccion = excel_service.autodetectar_columnas(self.excel_headers)
+            for clave, combo in zip(
+                ("descripcion", "codigo", "precio", "cantidad"), combos
+            ):
+                indice = deteccion.get(clave)
+                if indice is not None:
+                    combo.setCurrentIndex(indice + 1)
+
+            for combo in combos:
+                combo.blockSignals(False)
+
+            self.excel_path = ruta
+            self.lbl_excel_path.setText(os.path.basename(ruta))
+            self.frm_mapping.setEnabled(True)
+
+            self._procesar_datos_excel()
+
+        except Exception as ex:
+            QMessageBox.critical(
+                self, "Error Excel", f"No se pudo leer el archivo:\n{str(ex)}"
+            )
+            self.status_bar.showMessage("Error al leer Excel")
+
+    def _procesar_datos_excel(self):
+        if not hasattr(self, "excel_ws") or not self.excel_ws:
+            return
+
+        indice_desc = self.cb_col_desc.currentIndex() - 1
+        indice_cod = self.cb_col_cod.currentIndex() - 1
+        indice_precio = self.cb_col_precio.currentIndex() - 1
+        indice_cant = self.cb_col_cantidad.currentIndex() - 1
+
+        self.excel_data = excel_service.extraer_etiquetas(
+            self.excel_ws,
+            idx_desc=indice_desc,
+            idx_cod=indice_cod,
+            idx_precio=indice_precio,
+            idx_cant=indice_cant,
+        )
+
+        total = sum(etiqueta.cantidad for etiqueta in self.excel_data)
+        self.status_bar.showMessage(
+            f"Excel cargado: {len(self.excel_data)} filas, {total} etiquetas"
+        )
+        self._actualizar_preview()
+
+    # ── Odoo ──────────────────────────────────────────────────────────────────
+    def _odoo_password(self) -> str:
+        if self._odoo_pwd_sesion:
+            return self._odoo_pwd_sesion
+        cifrada = self.odoo_cfg.get("password_cifrada", "")
+        return desproteger(cifrada) if cifrada else ""
+
+    def _odoo_config_para_conectar(self):
+        """Devuelve un dict para ``OdooConfig`` o ``None`` si falta algo."""
+        password = self._odoo_password()
+        url = str(self.odoo_cfg.get("url", "")).strip()
+        db = str(self.odoo_cfg.get("db", "")).strip()
+        usuario = str(self.odoo_cfg.get("usuario", "")).strip()
+        if not (url and db and usuario and password):
+            return None
+        return {"url": url, "db": db, "usuario": usuario, "password": password}
+
+    def _actualizar_estado_odoo(self):
+        if not hasattr(self, "lbl_odoo_estado"):
+            return
+        url = str(self.odoo_cfg.get("url", "")).strip()
+        db = str(self.odoo_cfg.get("db", "")).strip()
+        usuario = str(self.odoo_cfg.get("usuario", "")).strip()
+        tiene_pwd = bool(self._odoo_password())
+        if not url:
+            self.lbl_odoo_estado.setText(
+                "Odoo no configurado. Usa «⚙ Configurar» en la barra superior."
+            )
+            return
+        estado_pwd = "contraseña guardada" if tiene_pwd else "sin contraseña"
+        self.lbl_odoo_estado.setText(
+            f"{usuario or 'sin usuario'} · {db or 'sin BD'} · {url}  ({estado_pwd})"
+        )
+
+    def _configurar_odoo(self):
+        dialogo = OdooConfigDialog(
+            self.odoo_cfg, password=self._odoo_password(), parent=self
+        )
+        if not dialogo.exec():
+            return
+        datos = dialogo.datos()
+        self._odoo_pwd_sesion = datos.pop("password", "")
+        self.odoo_cfg = {
+            "url": datos["url"],
+            "db": datos["db"],
+            "usuario": datos["usuario"],
+            "guardar_password": datos["guardar_password"],
+            "password_cifrada": self.odoo_cfg.get("password_cifrada", ""),
+        }
+        self._actualizar_estado_odoo()
+        self._guardar_cfg()
+        self.status_bar.showMessage("Configuración de Odoo guardada.")
+
+    def _iniciar_worker_odoo(self, worker, al_listo, al_fallo):
+        if self._odoo_thread is not None:
+            self._odoo_thread.quit()
+            self._odoo_thread.wait(2000)
+
+        self._odoo_loading = True
+        self._actualizar_botones_odoo()
+        self._odoo_thread = QThread(self)
+        self._odoo_worker = worker
+        worker.moveToThread(self._odoo_thread)
+        self._odoo_thread.started.connect(worker.run)
+        self._odoo_thread.finished.connect(self._odoo_thread.deleteLater)
+        worker.listo.connect(al_listo)
+        worker.fallo.connect(al_fallo)
+        self._odoo_thread.start()
+
+    def _finalizar_odoo(self):
+        self._odoo_loading = False
+        if self._odoo_thread is not None:
+            self._odoo_thread.quit()
+            self._odoo_thread.wait(2000)
+            self._odoo_thread = None
+            self._odoo_worker = None
+        self._actualizar_botones_odoo()
+
+    def _actualizar_botones_odoo(self):
+        for nombre in ("btn_odoo_buscar",):
+            boton = getattr(self, nombre, None)
+            if boton is not None:
+                boton.setEnabled(not self._odoo_loading)
+        for nombre in ("ed_odoo_busqueda",):
+            widget = getattr(self, nombre, None)
+            if widget is not None:
+                widget.setEnabled(not self._odoo_loading)
+
+    def _mostrar_carga(self, titulo: str, detalle: str = "") -> None:
+        """Muestra el icono con la carga circular sobre la ventana."""
+        if self._carga is None:
+            self._carga = SplashScreen(self)
+        self._carga.set_mensaje(titulo, detalle)
+        self._carga.mostrar()
+
+    def _ocultar_carga(self) -> None:
+        if self._carga is not None:
+            self._carga.finish()
+
+    def _cargar_recepciones(self):
+        if self._odoo_loading:
+            return
+        busqueda = (
+            self.ed_odoo_busqueda.text().strip()
+            if hasattr(self, "ed_odoo_busqueda")
+            else ""
+        )
+        if not busqueda:
+            self._odoo_recepciones = []
+            self._seleccionar_recepcion(None)
+            self.status_bar.showMessage(
+                "Escribe el número de factura del proveedor y pulsa Buscar."
+            )
+            return
+        config = self._odoo_config_para_conectar()
+        if config is None:
+            QMessageBox.information(
+                self,
+                "Odoo",
+                "Configura primero la URL, la base de datos, el usuario y la contraseña.",
+            )
+            self._configurar_odoo()
+            return
+        self.status_bar.showMessage(
+            f"Buscando recepciones con «{busqueda}» en Odoo…"
+        )
+        self._mostrar_carga(
+            "Buscando factura…",
+            f"Consultando «{busqueda}» en Odoo…",
+        )
+        self._odoo_loading = True
+        self._actualizar_botones_odoo()
+        worker = OdooRecepcionesWorker(config, busqueda)
+        self._iniciar_worker_odoo(
+            worker, self._on_recepciones_ok, self._on_odoo_error
+        )
+
+    def _on_recepciones_ok(self, recepciones):
+        self._odoo_recepciones = list(recepciones)
+        self._finalizar_odoo()
+        busqueda = (
+            self.ed_odoo_busqueda.text().strip()
+            if hasattr(self, "ed_odoo_busqueda")
+            else ""
+        )
+        if not self._odoo_recepciones:
+            self._seleccionar_recepcion(None)
+            filtro = f" para «{busqueda}»" if busqueda else ""
+            self.status_bar.showMessage(
+                f"Odoo: sin recepciones{filtro}."
+            )
+            return
+        self._seleccionar_recepcion(self._odoo_recepciones[0])
+        filtro = f" para «{busqueda}»" if busqueda else ""
+        total = len(self._odoo_recepciones)
+        if total > 1:
+            self.status_bar.showMessage(
+                f"Odoo: {total} recepciones{filtro}; "
+                f"mostrando {self._odoo_recepciones[0].nombre}."
+            )
+        else:
+            self.status_bar.showMessage(
+                f"Odoo: recepción {self._odoo_recepciones[0].nombre}{filtro}."
+            )
+
+    def _seleccionar_recepcion(self, recepcion: Recepcion | None):
+        """Carga automáticamente las líneas de la recepción encontrada."""
+        self._recepcion_actual = recepcion
+        self._odoo_lineas = []
+        self.tabla_odoo.setRowCount(0)
+        self._actualizar_resumen_odoo()
+        self._actualizar_preview()
+        if recepcion is None:
+            self._ocultar_carga()
+            return
+
+        config = self._odoo_config_para_conectar()
+        if config is None:
+            self._ocultar_carga()
+            return
+        self.status_bar.showMessage(
+            f"Cargando líneas de la recepción {recepcion.nombre}…"
+        )
+        detalle = recepcion.nombre
+        if recepcion.proveedor:
+            detalle += f" · {recepcion.proveedor}"
+        self._mostrar_carga("Cargando recepción…", detalle)
+        self._odoo_loading = True
+        self._actualizar_botones_odoo()
+        worker = OdooLineasWorker(config, int(recepcion.id))
+        self._iniciar_worker_odoo(
+            worker, self._on_lineas_ok, self._on_odoo_error
+        )
+
+    def _on_lineas_ok(self, picking_id, lineas):
+        self._finalizar_odoo()
+        if (
+            self._recepcion_actual is not None
+            and int(picking_id) != self._recepcion_actual.id
+        ):
+            return
+        self._ocultar_carga()
+        self._odoo_lineas = list(lineas)
+        self._poblar_tabla_odoo()
+        nombre = (
+            self._recepcion_actual.nombre if self._recepcion_actual else "—"
+        )
+        self.status_bar.showMessage(
+            f"Recepción {nombre}: {len(self._odoo_lineas)} líneas de producto."
+        )
+
+    def _on_odoo_error(self, mensaje):
+        self._finalizar_odoo()
+        self._ocultar_carga()
+        self.status_bar.showMessage("Error al conectar con Odoo.")
+        QMessageBox.critical(
+            self, "Odoo", f"No se pudo obtener la información:\n{mensaje}"
+        )
+
+    def _poblar_tabla_odoo(self):
+        self._odoo_actualizando = True
+        try:
+            self.tabla_odoo.setRowCount(0)
+            for fila, linea in enumerate(self._odoo_lineas):
+                self.tabla_odoo.insertRow(fila)
+
+                check = QTableWidgetItem()
+                check.setFlags(
+                    Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+                )
+                check.setCheckState(
+                    Qt.CheckState.Checked
+                    if linea.etiquetas > 0
+                    else Qt.CheckState.Unchecked
+                )
+                self.tabla_odoo.setItem(fila, 0, check)
+
+                self.tabla_odoo.setItem(
+                    fila, 1, QTableWidgetItem(linea.producto)
+                )
+                self.tabla_odoo.setItem(fila, 2, QTableWidgetItem(linea.codigo))
+                self.tabla_odoo.setItem(
+                    fila, 3, QTableWidgetItem(linea.ubicacion)
+                )
+                self.tabla_odoo.setItem(
+                    fila, 4, QTableWidgetItem(linea.cantidad_texto)
+                )
+
+                spin = QSpinBox()
+                spin.setRange(0, 9999)
+                spin.setValue(max(0, linea.etiquetas))
+                spin.valueChanged.connect(
+                    lambda valor, i=fila: self._on_etiquetas_odoo(i, valor)
+                )
+                self.tabla_odoo.setCellWidget(fila, 5, spin)
+        finally:
+            self._odoo_actualizando = False
+
+        self._actualizar_resumen_odoo()
+        self._actualizar_preview()
+
+    def _on_etiquetas_odoo(self, fila, valor):
+        if 0 <= fila < len(self._odoo_lineas):
+            self._odoo_lineas[fila].etiquetas = int(valor)
+            check = self.tabla_odoo.item(fila, 0)
+            if check is not None:
+                self._odoo_actualizando = True
+                try:
+                    check.setCheckState(
+                        Qt.CheckState.Checked
+                        if valor > 0
+                        else Qt.CheckState.Unchecked
+                    )
+                finally:
+                    self._odoo_actualizando = False
+            self._actualizar_resumen_odoo()
+            self._actualizar_preview()
+
+    def _on_item_odoo_cambiado(self, item):
+        """Sincroniza la casilla de verificación con el contador de etiquetas."""
+        if self._odoo_actualizando or item.column() != 0:
+            return
+        fila = item.row()
+        if not (0 <= fila < len(self._odoo_lineas)):
+            return
+        marcar = item.checkState() == Qt.CheckState.Checked
+        spin = self.tabla_odoo.cellWidget(fila, 5)
+        if isinstance(spin, QSpinBox):
+            if marcar and spin.value() <= 0:
+                spin.setValue(
+                    max(0, int(self._odoo_lineas[fila].cantidad_recibida))
+                )
+            elif not marcar:
+                spin.setValue(0)
+
+    def _marcar_todo_odoo(self, marcar: bool):
+        self._odoo_actualizando = True
+        try:
+            for fila, linea in enumerate(self._odoo_lineas):
+                valor = max(0, int(linea.cantidad_recibida)) if marcar else 0
+                linea.etiquetas = valor
+                spin = self.tabla_odoo.cellWidget(fila, 5)
+                if isinstance(spin, QSpinBox):
+                    spin.blockSignals(True)
+                    spin.setValue(valor)
+                    spin.blockSignals(False)
+                check = self.tabla_odoo.item(fila, 0)
+                if check is not None:
+                    check.setCheckState(
+                        Qt.CheckState.Checked
+                        if valor > 0
+                        else Qt.CheckState.Unchecked
+                    )
+        finally:
+            self._odoo_actualizando = False
+        self._actualizar_resumen_odoo()
+        self._actualizar_preview()
+
+    def _actualizar_resumen_odoo(self):
+        if not hasattr(self, "lbl_odoo_resumen"):
+            return
+        total = sum(max(0, int(l.etiquetas)) for l in self._odoo_lineas)
+        lineas = sum(1 for l in self._odoo_lineas if l.etiquetas > 0)
+        self.lbl_odoo_resumen.setText(
+            f"{lineas} línea{'s' if lineas != 1 else ''} · {total} etiqueta{'s' if total != 1 else ''}"
+        )
+
+    def _etiquetas_odoo(self) -> list[Etiqueta]:
+        resultado: list[Etiqueta] = []
+        for linea in self._odoo_lineas:
+            if linea.etiquetas <= 0:
+                continue
+            resultado.extend(linea.a_etiqueta().expandir())
+        return resultado
+
+    def _actualizar_preview(self):
+        self._actualizar_etiqueta_recepcion()
+        etiquetas = self._get_etiquetas()
+        n = len(etiquetas)
+        copias = self.sb_copias.value() if hasattr(self, "sb_copias") else 1
+        fuente = self.cb_fuente.currentText() if hasattr(self, "cb_fuente") else "Arial"
+        tam1 = self.sb_tam1.value() if hasattr(self, "sb_tam1") else 7
+        tam2 = self.sb_tam2.value() if hasattr(self, "sb_tam2") else 12
+        flags = self._get_flags()
+
+        if n == 0:
+            self.preview_widget.set_data(None, flags, fuente, tam1, tam2)
+            self.lbl_preview_txt.setText("Sin etiquetas")
+            self.lbl_count.setText("")
+            return
+
+        self.preview_widget.set_data(etiquetas[0], flags, fuente, tam1, tam2)
+
+        if self.rb_odoo.isChecked():
+            muestra = " | ".join(
+                [
+                    f"{e.codigo}" + (f" → {e.ubicacion}" if e.ubicacion else "")
+                    for e in etiquetas[:4]
+                ]
+            )
+        else:
+            muestra = " | ".join(
+                [f"{e.codigo} ({e.precio})" for e in etiquetas[:4]]
+            )
+        if n > 4:
+            muestra += f"  … +{n - 4} más"
+        self.lbl_preview_txt.setText(muestra)
+
+        total = n * copias
+        self.lbl_count.setText(
+            f"{n} etiqueta{'s' if n != 1 else ''}  ×  {copias} copia{'s' if copias != 1 else ''}  =  {total} páginas"
+        )
+
+    def _actualizar_etiqueta_recepcion(self):
+        """Muestra el número de recepción bajo la vista previa (solo Odoo)."""
+        if not hasattr(self, "lbl_recepcion_preview"):
+            return
+        recepcion = self._recepcion_actual
+        if self.rb_odoo.isChecked() and recepcion is not None:
+            self.lbl_recepcion_preview.setText(recepcion.nombre)
+            self.lbl_recepcion_preview.show()
+        else:
+            self.lbl_recepcion_preview.clear()
+            self.lbl_recepcion_preview.hide()
+
+    def _limpiar(self):
+        self._ocultar_carga()
+        if self.rb_manual.isChecked():
+            self.table_manual.setRowCount(0)
+            self.table_manual.insertRow(0)
+        elif self.rb_excel.isChecked():
+            self.excel_data = []
+            self.excel_path = ""
+            self.lbl_excel_path.setText("Ningún archivo seleccionado")
+        elif self.rb_odoo.isChecked():
+            self._odoo_recepciones = []
+            self._recepcion_actual = None
+            self._odoo_lineas = []
+            self.tabla_odoo.setRowCount(0)
+            self._actualizar_resumen_odoo()
+        self._actualizar_preview()
+
+    def _datos_validos(self) -> list[Etiqueta] | None:
+        etiquetas = self._get_etiquetas()
+        if not etiquetas:
+            QMessageBox.warning(self, "Sin datos", "No hay etiquetas para generar.")
+            return None
+        flags = self._get_flags()
+        if not any(flags.values()):
+            QMessageBox.warning(
+                self,
+                "Sin contenido",
+                "Seleccione al menos un elemento para imprimir "
+                "(Descripción, Código, Precio o Ubicación).",
+            )
+            return None
+        return etiquetas
+
+    def _accion_pdf(self):
+        etiquetas = self._datos_validos()
+        if etiquetas is None:
+            return
+        ruta, _ = QFileDialog.getSaveFileName(
+            self, "Guardar PDF", "etiquetas_ubicacion.pdf", "PDF (*.pdf)"
+        )
+        if not ruta:
+            return
+        self._generar_y_guardar(etiquetas, ruta, abrir=self.chk_abrir.isChecked())
+
+    def _accion_imprimir(self):
+        etiquetas = self._datos_validos()
+        if etiquetas is None:
+            return
+        fd, tmp = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        ok = self._generar_y_guardar(etiquetas, tmp, abrir=False, silencioso=True)
+        if ok:
+            try:
+                combo = getattr(self, "cb_impresora", None)
+                impresora_sel = (combo.currentData() or "") if combo else ""
+                impresora_sel = str(impresora_sel).strip()
+
+                QApplication.setOverrideCursor(
+                    Qt.CursorShape.WaitCursor
+                )
+                try:
+                    QApplication.processEvents()
+                    imprimir_pdf_windows(tmp, impresora=impresora_sel)
+                finally:
+                    QApplication.restoreOverrideCursor()
+
+                nombre_imp = (
+                    impresora_sel
+                    or get_default_printer()
+                    or "predeterminada"
+                )
+                self.status_bar.showMessage(
+                    f"✔  Enviado a impresora [{nombre_imp}]: "
+                    f"{len(etiquetas) * self.sb_copias.value()} páginas"
+                )
+            except Exception as ex:
+                QMessageBox.critical(self, "Error de impresión", str(ex))
+
+    def _generar_y_guardar(
+        self, etiquetas, ruta, abrir=False, silencioso=False
+    ) -> bool:
+        copias = self.sb_copias.value()
+        fuente = self.cb_fuente.currentText()
+        tam1 = self.sb_tam1.value()
+        tam2 = self.sb_tam2.value()
+        flags = self._get_flags()
+        total = len(etiquetas) * copias
+
+        try:
+            self.status_bar.showMessage(f"Generando {total} páginas…")
+            QApplication.processEvents()
+            generar_pdf(
+                etiquetas,
+                ruta,
+                copies=copias,
+                fuente=fuente,
+                tam1=tam1,
+                tam2=tam2,
+                flags=flags,
+            )
+            self._guardar_cfg()
+            self.status_bar.showMessage(
+                f"✔  PDF guardado: {os.path.basename(ruta)}  ({total} páginas)"
+            )
+            if not silencioso:
+                QMessageBox.information(
+                    self,
+                    "PDF generado",
+                    f"Etiquetas: {len(etiquetas)}\n"
+                    f"Copias c/u: {copias}\n"
+                    f"Total páginas: {total}\n\n{ruta}",
+                )
+            if abrir:
+                abrir_pdf(ruta)
+            return True
+        except Exception as ex:
+            self.status_bar.showMessage("Error al generar el PDF.")
+            QMessageBox.critical(self, "Error", str(ex))
+            return False
+
+    # ── Configuración ─────────────────────────────────────────────────────────
+    def _cargar_cfg_ui(self):
+        cfg = self.cfg
+        if cfg.get("modo") == "serie":
+            self.rb_serie.setChecked(True)
+        elif cfg.get("modo") == "excel":
+            self.rb_excel.setChecked(True)
+        elif cfg.get("modo") == "odoo":
+            self.rb_odoo.setChecked(True)
+        else:
+            self.rb_manual.setChecked(True)
+
+        self._on_modo()
+
+        idx = self.cb_fuente.findText(cfg.get("fuente", "Helvetica"))
+        if idx >= 0:
+            self.cb_fuente.setCurrentIndex(idx)
+
+        self.sb_tam1.setValue(cfg.get("tam_linea1", 7))
+        self.sb_tam2.setValue(cfg.get("tam_linea2", 12))
+        self.sb_copias.setValue(cfg.get("copias", 1))
+        self.chk_abrir.setChecked(cfg.get("abrir_pdf", True))
+        self.chk_update.setChecked(cfg.get("auto_update", True))
+
+        self.chk_desc.setChecked(cfg.get("mostrar_desc", True))
+        self.chk_cod.setChecked(cfg.get("mostrar_cod", True))
+        self.chk_precio.setChecked(cfg.get("mostrar_precio", True))
+        self.chk_ubicacion.setChecked(cfg.get("mostrar_ubicacion", True))
+
+        self.odoo_cfg = dict(cfg.get("odoo", {}))
+        self._actualizar_estado_odoo()
+
+        for key, campo in self._serie_vars.items():
+            campo.setText(cfg.get("serie", {}).get(key, self.cfg["serie"][key]))
+
+        # Restaurar impresora guardada
+        impresora_guardada = cfg.get("impresora", "")
+        if impresora_guardada and hasattr(self, "cb_impresora"):
+            idx_imp = self.cb_impresora.findData(impresora_guardada)
+            if idx_imp >= 0:
+                self.cb_impresora.setCurrentIndex(idx_imp)
+
+        # Restaurar secciones visibles sin disparar los manejadores.
+        for accion, clave in (
+            (self.act_preview, "mostrar_vista_previa"),
+            (self.act_opciones, "mostrar_opciones"),
+        ):
+            accion.blockSignals(True)
+            accion.setChecked(bool(cfg.get(clave, True)))
+            accion.blockSignals(False)
+        self._aplicar_visibilidad()
+
+    def _guardar_cfg(self):
+        modo = "manual"
+        if self.rb_serie.isChecked():
+            modo = "serie"
+        elif self.rb_excel.isChecked():
+            modo = "excel"
+        elif self.rb_odoo.isChecked():
+            modo = "odoo"
+
+        # Guardar impresora seleccionada (vacío si es predeterminada del sistema)
+        combo = getattr(self, "cb_impresora", None)
+        impresora_sel = (combo.currentData() or "") if combo else ""
+        impresora_sel = str(impresora_sel).strip()
+
+        odoo_guardar = dict(self.odoo_cfg)
+        password = self._odoo_pwd_sesion
+        if odoo_guardar.get("guardar_password") and password:
+            odoo_guardar["password_cifrada"] = proteger(password)
+        elif not odoo_guardar.get("guardar_password"):
+            odoo_guardar.pop("password_cifrada", None)
+
+        cfg = {
+            "fuente": self.cb_fuente.currentText(),
+            "tam_linea1": self.sb_tam1.value(),
+            "tam_linea2": self.sb_tam2.value(),
+            "copias": self.sb_copias.value(),
+            "abrir_pdf": self.chk_abrir.isChecked(),
+            "auto_update": self.chk_update.isChecked(),
+            "modo": modo,
+            "mostrar_desc": self.chk_desc.isChecked(),
+            "mostrar_cod": self.chk_cod.isChecked(),
+            "mostrar_precio": self.chk_precio.isChecked(),
+            "mostrar_ubicacion": self.chk_ubicacion.isChecked(),
+            "mostrar_vista_previa": self.act_preview.isChecked(),
+            "mostrar_opciones": self.act_opciones.isChecked(),
+            "impresora": impresora_sel,
+            "serie": {k: v.text() for k, v in self._serie_vars.items()},
+            "odoo": odoo_guardar,
+        }
+        guardar_cfg(cfg)
+
+    # ── Actualizaciones ───────────────────────────────────────────────────────
+    def _comprobar_actualizacion(self, forzar=False):
+        if not forzar and not (
+            getattr(self, "chk_update", None) and self.chk_update.isChecked()
+        ):
+            return
+        if getattr(self, "_update_checking", False):
+            return
+        self._update_checking = True
+        try:
+            self.status_bar.showMessage("Comprobando actualizaciones…")
+            self.thread_check = QThread(self)
+            self.worker_check = CheckUpdateWorker()
+            self.worker_check.moveToThread(self.thread_check)
+            self.thread_check.started.connect(self.worker_check.run)
+            self.thread_check.finished.connect(self.thread_check.deleteLater)
+            self.worker_check.listo.connect(self._on_check_ok)
+            self.worker_check.fallo.connect(self._on_check_fail)
+            self.thread_check.start()
+        except Exception:
+            self._update_checking = False
+
+    def _on_check_ok(self, data):
+        self._update_checking = False
+        try:
+            self.thread_check.quit()
+        except Exception:
+            pass
+        nueva = normalizar_version(data.get("version", ""))
+        actual = normalizar_version(VERSION)
+        if data.get("prerelease"):
+            if hasattr(self, "btn_update_hdr"):
+                self.btn_update_hdr.setVisible(False)
+            return
+        if not nueva or not es_mas_nueva(actual, nueva):
+            if hasattr(self, "btn_update_hdr"):
+                self.btn_update_hdr.setVisible(False)
+            if self.status_bar:
+                self.status_bar.showMessage("Versión actualizada.")
+            return
+        self._update_info = data
+        if hasattr(self, "btn_update_hdr"):
+            self.btn_update_hdr.setText(f"Actualizar a v{nueva}")
+            self.btn_update_hdr.setVisible(True)
+        url = data.get("download_url")
+        if not url:
+            if self.status_bar:
+                self.status_bar.showMessage(
+                    "No se encontró el instalador en la última versión."
+                )
+            return
+        notas = (data.get("notas") or "").strip()
+        mensaje = (
+            f"Nueva versión {nueva} disponible. (Tu versión: {actual})\n\n"
+            + (f"{notas}\n\n" if notas else "")
+            + "¿Quieres descargarla e instalarla ahora?"
+        )
+        resp = QMessageBox.question(
+            self,
+            "Actualización disponible",
+            mensaje,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if resp == QMessageBox.StandardButton.Yes:
+            self._descargar_actualizacion(
+                url, data.get("asset_name") or "actualizacion.exe"
+            )
+
+    def _actualizar_desde_header(self):
+        data = getattr(self, "_update_info", None)
+        if not data:
+            self._comprobar_actualizacion(forzar=True)
+            return
+        url = data.get("download_url")
+        if url:
+            self._descargar_actualizacion(
+                url, data.get("asset_name") or "actualizacion.exe"
+            )
+        else:
+            self._comprobar_actualizacion(forzar=True)
+
+    def _on_check_fail(self, mensaje):
+        self._update_checking = False
+        try:
+            self.thread_check.quit()
+        except Exception:
+            pass
+        if self.status_bar:
+            self.status_bar.showMessage("No se pudo comprobar actualizaciones.")
+
+    def _descargar_actualizacion(self, url, nombre):
+        tmpdir = tempfile.mkdtemp(prefix="ga_update_")
+        destino = os.path.join(tmpdir, nombre)
+        self._dl_progress = QProgressDialog(
+            "Descargando actualización…", None, 0, 100, self
+        )
+        self._dl_progress.setWindowTitle("Actualización")
+        self._dl_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._dl_progress.setValue(0)
+        self._dl_progress.setAutoClose(False)
+        self._dl_progress.setAutoReset(False)
+
+        self.thread_dl = QThread(self)
+        self.worker_dl = DescargaWorker(url, destino)
+        self.worker_dl.moveToThread(self.thread_dl)
+        self.thread_dl.started.connect(self.worker_dl.run)
+        self.thread_dl.finished.connect(self.thread_dl.deleteLater)
+        self.worker_dl.progreso.connect(self._on_dl_progreso)
+        self.worker_dl.listo.connect(self._on_dl_ok)
+        self.worker_dl.fallo.connect(self._on_dl_fail)
+        self.thread_dl.start()
+
+    def _on_dl_progreso(self, done, total):
+        if total and done is not None:
+            self._dl_progress.setValue(min(int(done * 100 / total), 100))
+
+    def _on_dl_ok(self, ruta):
+        try:
+            self._dl_progress.setValue(100)
+            self._dl_progress.close()
+        except Exception:
+            pass
+        if not es_frozen():
+            QMessageBox.information(
+                self,
+                "Actualización descargada",
+                f"El archivo se descargó en:\n{ruta}\n\n"
+                "Como la app se está ejecutando desde Python, instálala "
+                "manualmente (sustituye el .exe o ejecuta el instalador).",
+            )
+            return
+        self._aplicar_actualizacion(ruta)
+
+    def _on_dl_fail(self, mensaje):
+        try:
+            self._dl_progress.close()
+        except Exception:
+            pass
+        QMessageBox.critical(
+            self,
+            "Error de descarga",
+            f"No se pudo descargar la actualización:\n{mensaje}",
+        )
+        if self.status_bar:
+            self.status_bar.showMessage("Error al descargar la actualización.")
+
+    def _aplicar_actualizacion(self, ruta):
+        try:
+            exe = os.path.realpath(sys.executable)
+            directorio = os.path.dirname(exe)
+            nombre = os.path.basename(exe)
+            nuevo = os.path.join(directorio, "_nueva_" + nombre)
+            shutil.move(ruta, nuevo)
+            bat = os.path.join(directorio, "_actualizar.bat")
+            contenido = (
+                "@echo off\r\n"
+                f'cd /d "{directorio}"\r\n'
+                ":espera\r\n"
+                f'tasklist /fi "IMAGENAME eq {nombre}" 2>nul | find /i "{nombre}" >nul\r\n'
+                "if %errorlevel%==0 ( timeout /t 1 /nobreak >nul & goto espera )\r\n"
+                f'move /y "{nuevo}" "{exe}"\r\n'
+                f'start "" "{exe}"\r\n'
+                'del "%~f0"\r\n'
+            )
+            with open(bat, "w") as archivo:
+                archivo.write(contenido)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["cmd", "/c", bat], shell=False, creationflags=flags)
+            QMessageBox.information(
+                self,
+                "Actualización",
+                "La actualización se instalará automáticamente al salir.\n"
+                "La aplicación se cerrará y se abrirá la nueva versión.",
+            )
+            self.close()
+        except Exception as ex:
+            QMessageBox.critical(
+                self,
+                "Error",
+                f"No se pudo preparar la actualización:\n{ex}",
+            )

@@ -2,10 +2,23 @@
 build/
 dist/
 *.spec
+# Los .spec del proyecto sí se versionan para reproducir el build
+!ETIQUETAS GA.spec
+!Generador Etiquetas Gran Almacen.spec
 
 # Configuracion local
 config.json
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+
+# Entornos virtuales
+.venv/
+venv/
+
+# Pruebas
+.pytest_cache/
+.coverage
+htmlcov/

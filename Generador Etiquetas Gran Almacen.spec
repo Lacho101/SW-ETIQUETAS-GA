@@ -1,12 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_submodules
+
+# ReportLab carga los módulos de códigos de barra de forma dinámica.
+hiddenimports = collect_submodules('reportlab.graphics.barcode')
 
 
 a = Analysis(
-    ['ETIQUETAS GA.py'],
+    ['ETIQUETAS GA.PY'],
     pathex=[],
     binaries=[],
     datas=[('icono.ico', '.')],
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

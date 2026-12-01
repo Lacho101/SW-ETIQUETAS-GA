@@ -4,10 +4,14 @@
   "tam_linea2": 12,
   "copias": 1,
   "abrir_pdf": false,
-  "modo": "excel",
+  "auto_update": true,
+  "modo": "odoo",
   "mostrar_desc": true,
   "mostrar_cod": true,
   "mostrar_precio": true,
+  "mostrar_ubicacion": true,
+  "mostrar_vista_previa": true,
+  "mostrar_opciones": false,
   "impresora": "",
   "serie": {
     "pref": "A",
@@ -17,5 +21,12 @@
     "n3f": "6",
     "n4i": "1",
     "n4f": "5"
+  },
+  "odoo": {
+    "url": "https://gran-almacen-test.alabool.mx",
+    "db": "odoo_test",
+    "usuario": "gallardomjorge@gmail.com",
+    "password_cifrada": "dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA11VCEt05YkC29aam37mGlwAAAAACAAAAAAAQZgAAAAEAACAAAABvtCsSVznYUFwVydiQGovaCy/xA422V5yHoZaN7TrjjwAAAAAOgAAAAAIAACAAAAA8phR1ITyvqVV/1tEYeresrRhWs33P3gCpnOupYlj5TyAAAABd2Mf0SAptF4NWi2kH6eQPQ+Tte0aDoQIyV5QzpxeNIkAAAADVruJk4OCaUJ/q2yTNkfMuAW/3Tk/95/xprkABq7rPYStgEV9BIFIRT9oa7NyRLdtVKXKoYHJlJiHPNaq3MSYl",
+    "guardar_password": true
   }
 }
