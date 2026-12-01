@@ -4,7 +4,7 @@ Aplicación de escritorio (PyQt6) para generar e imprimir etiquetas de ubicació
 de **51,20 × 25,00 mm (EVA58)** desde datos manuales, por serie, desde Excel o
 desde las recepciones de **Odoo 18**.
 
-La versión actual es la **2.2.3** y mantiene el mismo ejecutable, la misma
+La versión actual es la **3.0.0** y mantiene el mismo ejecutable, la misma
 configuración y el flujo de actualización por GitHub Releases de versiones
 anteriores.
 
@@ -52,7 +52,7 @@ SW-ETIQUETAS-GA/
 │       ├── main_window.py       # Ventana principal
 │       ├── odoo_dialog.py       # Diálogo de credenciales de Odoo
 │       ├── preview.py           # Vista previa de la etiqueta
-│       ├── splash.py            # Carga con icono y anillo animado
+│       ├── splash.py            # Carga con logo y anillo animado
 │       ├── theme.py             # Hoja de estilos Qt
 │       └── workers.py           # Hilos de actualización/descarga/Odoo
 ├── tests/                       # Pruebas con pytest
@@ -70,7 +70,7 @@ SW-ETIQUETAS-GA/
 | --- | --- |
 | `core/models.py` | Modelo `Etiqueta`, normalización y expansión por cantidad. |
 | `core/series.py` | Cálculo de rangos `prefijo.n2.n3.n4`. |
-| `core/version.py` | Comparación segura de versiones (`v2.2.3`). |
+| `core/version.py` | Comparación segura de versiones (`v3.0.0`). |
 | `services/pdf.py` | Composición y centrado de los bloques en el PDF. |
 | `services/excel.py` | Cabeceras, autodetección de columnas y extracción de filas. |
 | `services/odoo.py` | Cliente XML-RPC/JSON-RPC, recepciones y líneas con ubicación. |
@@ -80,7 +80,7 @@ SW-ETIQUETAS-GA/
 | `ui/main_window.py` | Formularios, acciones y persistencia de la UI. |
 | `ui/odoo_dialog.py` | Configuración y prueba de conexión con Odoo. |
 | `ui/preview.py` | Dibujo aproximado de la etiqueta. |
-| `ui/splash.py` | Pantalla de carga con icono centrado y anillo circular animado. |
+| `ui/splash.py` | Pantalla de carga con `carga.png` recortado y anillo circular animado. |
 | `ui/workers.py` | Trabajo de red fuera del hilo de la interfaz. |
 | `config.py` | Carga/guardado de `config.json` y rutas empaquetadas. |
 
@@ -98,10 +98,10 @@ python "ETIQUETAS GA.PY"
 python -m etiquetas_ga
 ```
 
-Al iniciar aparece una **pantalla de carga** con el icono de la aplicación en el
-centro, rodeado por un anillo que gira continuamente. Se mantiene visible al
-menos ~0,7 s mientras se construye la ventana principal y luego se cierra
-automáticamente.
+Al iniciar aparece una **pantalla de carga** con el logo `carga.png` en el
+centro, recortado a su contenido y rodeado por un anillo que gira continuamente.
+Se mantiene visible al menos ~0,7 s mientras se construye la ventana principal y
+luego se cierra automáticamente.
 
 ## Secciones visibles
 
@@ -209,8 +209,8 @@ pyinstaller "ETIQUETAS GA.spec"
 ```
 
 El resultado es `dist/ETIQUETAS GA.exe`. El `.spec` incluye los submódulos de
-códigos de barra de ReportLab y el icono. `Generador Etiquetas Gran Almacen.spec`
-se mantiene como alternativa heredada.
+códigos de barra de ReportLab, el icono y el logo de carga `carga.png`.
+`Generador Etiquetas Gran Almacen.spec` se mantiene como alternativa heredada.
 
 ## Compatibilidad conservada
 

@@ -1,19 +1,30 @@
-"""Pantalla de carga: icono centrado y anillo circular animado."""
+"""Pantalla de carga: logo centrado y anillo circular animado."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRegion,
+)
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from ..config import resolver_ruta
 
-TARJETA_W = 320
-TARJETA_H = 300
+TARJETA_W = 380
+TARJETA_H = 400
 MARGEN = 12
+CENTRO_Y = 164
+RADIO_ANILLO = 130
+GROSOR_ANILLO = 5
+LOGO_MAX_W = 220
+LOGO_MAX_H = 110
 ICONO = 96
-RADIO_ANILLO = 68
-GROSOR_ANILLO = 4.5
 
 NARANJA = QColor("#F08800")
 PISTA = QColor("#EDEFF3")
@@ -22,9 +33,24 @@ GRIS = QColor("#7A808A")
 BORDE = QColor("#E5E8EE")
 VELO = QColor(15, 23, 42, 90)
 
+_logo_cache: QPixmap | None = None
+
+
+def _logo_carga() -> QPixmap:
+    """Carga ``carga.png`` y recorta su margen transparente (una sola vez)."""
+    global _logo_cache
+    if _logo_cache is None:
+        pixmap = QPixmap(resolver_ruta("carga.png"))
+        if not pixmap.isNull():
+            recorte = QRegion(pixmap.mask()).boundingRect()
+            if not recorte.isEmpty():
+                pixmap = pixmap.copy(recorte)
+        _logo_cache = pixmap
+    return _logo_cache
+
 
 class SplashScreen(QWidget):
-    """Icono en el centro con una carga circular girando a su alrededor.
+    """Logo en el centro con una carga circular girando a su alrededor.
 
     Sin ``parent`` es una ventana independiente (arranque de la aplicación).
     Con ``parent`` es una capa sobre la ventana (búsqueda de facturas).
@@ -40,9 +66,19 @@ class SplashScreen(QWidget):
         self._titulo = titulo
         self._detalle = detalle
         self._angulo = 0
-        self._icono: QPixmap = QIcon(resolver_ruta("icono.ico")).pixmap(
-            QSize(ICONO, ICONO)
-        )
+        self._logo = _logo_carga()
+        if not self._logo.isNull():
+            self._logo = self._logo.scaled(
+                LOGO_MAX_W,
+                LOGO_MAX_H,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        self._icono = QPixmap()
+        if self._logo.isNull():
+            self._icono = QIcon(resolver_ruta("icono.ico")).pixmap(
+                QSize(ICONO, ICONO)
+            )
 
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -134,9 +170,9 @@ class SplashScreen(QWidget):
         pintor.setBrush(QColor("#FFFFFF"))
         pintor.drawRoundedRect(tarjeta, 18, 18)
 
-        # Centro del icono y anillo.
+        # Centro del logo y anillo.
         centro = tarjeta.center()
-        centro.setY(tarjeta.top() + 120)
+        centro.setY(tarjeta.top() + CENTRO_Y)
         anillo = QRectF(
             centro.x() - RADIO_ANILLO,
             centro.y() - RADIO_ANILLO,
@@ -149,7 +185,7 @@ class SplashScreen(QWidget):
         pintor.setBrush(Qt.BrushStyle.NoBrush)
         pintor.drawEllipse(anillo)
 
-        # Arco naranja que gira alrededor del icono.
+        # Arco naranja que gira alrededor del logo.
         pintor.setPen(
             QPen(
                 NARANJA,
@@ -160,8 +196,25 @@ class SplashScreen(QWidget):
         )
         pintor.drawArc(anillo, -self._angulo * 16, 100 * 16)
 
-        # Icono de la aplicación (o respaldo con las iniciales).
-        if self._icono.isNull():
+        # Logo de la empresa (o icono de respaldo).
+        if not self._logo.isNull():
+            ancho_logo = self._logo.width()
+            alto_logo = self._logo.height()
+            pintor.drawPixmap(
+                int(centro.x() - ancho_logo / 2),
+                int(centro.y() - alto_logo / 2),
+                self._logo,
+            )
+        elif not self._icono.isNull():
+            lado = ICONO
+            pintor.drawPixmap(
+                int(centro.x() - lado / 2),
+                int(centro.y() - lado / 2),
+                lado,
+                lado,
+                self._icono,
+            )
+        else:
             lado = 78
             caja = QRectF(
                 centro.x() - lado / 2,
@@ -175,15 +228,6 @@ class SplashScreen(QWidget):
             pintor.setPen(QColor("#FFFFFF"))
             pintor.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
             pintor.drawText(caja, Qt.AlignmentFlag.AlignCenter, "GA")
-        else:
-            lado = ICONO
-            pintor.drawPixmap(
-                int(centro.x() - lado / 2),
-                int(centro.y() - lado / 2),
-                lado,
-                lado,
-                self._icono,
-            )
 
         # Título y detalle bajo el anillo.
         pintor.setPen(TEXTO)
@@ -191,7 +235,7 @@ class SplashScreen(QWidget):
         pintor.drawText(
             QRectF(
                 tarjeta.left(),
-                centro.y() + RADIO_ANILLO + 26,
+                centro.y() + RADIO_ANILLO + 24,
                 tarjeta.width(),
                 26,
             ),
@@ -205,9 +249,9 @@ class SplashScreen(QWidget):
             pintor.drawText(
                 QRectF(
                     tarjeta.left() + 18,
-                    centro.y() + RADIO_ANILLO + 54,
+                    centro.y() + RADIO_ANILLO + 52,
                     tarjeta.width() - 36,
-                    42,
+                    44,
                 ),
                 Qt.AlignmentFlag.AlignHCenter
                 | Qt.AlignmentFlag.AlignTop

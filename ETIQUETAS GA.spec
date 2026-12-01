@@ -10,7 +10,7 @@ a = Analysis(
     ['ETIQUETAS GA.PY'],
     pathex=[],
     binaries=[],
-    datas=[('icono.ico', '.')],
+    datas=[('icono.ico', '.'), ('carga.png', '.')],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
