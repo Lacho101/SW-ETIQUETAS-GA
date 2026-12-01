@@ -53,6 +53,7 @@ from ..services.printing import (
     imprimir_pdf_windows,
 )
 from ..services.secure_store import desproteger, proteger
+from ..services.updates import entorno_sin_pyinstaller, limpiar_notas
 from .odoo_dialog import OdooConfigDialog
 from .preview import EtiquetaPreview
 from .splash import SplashScreen
@@ -1448,22 +1449,28 @@ class MainWindow(QMainWindow):
                     "No se encontró el instalador en la última versión."
                 )
             return
-        notas = (data.get("notas") or "").strip()
+        notas = limpiar_notas(data.get("notas") or "")
         mensaje = (
             f"Nueva versión {nueva} disponible. (Tu versión: {actual})\n\n"
             + (f"{notas}\n\n" if notas else "")
             + "¿Quieres descargarla e instalarla ahora?"
         )
-        resp = QMessageBox.question(
-            self,
-            "Actualización disponible",
-            mensaje,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if resp == QMessageBox.StandardButton.Yes:
+        if self._preguntar_actualizacion(mensaje):
             self._descargar_actualizacion(
                 url, data.get("asset_name") or "actualizacion.exe"
             )
+
+    def _preguntar_actualizacion(self, mensaje: str) -> bool:
+        """Muestra el aviso con botones en español (sin depender de Qt)."""
+        caja = QMessageBox(self)
+        caja.setWindowTitle("Actualización disponible")
+        caja.setIcon(QMessageBox.Icon.Question)
+        caja.setText(mensaje)
+        btn_si = caja.addButton("Sí", QMessageBox.ButtonRole.AcceptRole)
+        btn_no = caja.addButton("No", QMessageBox.ButtonRole.RejectRole)
+        caja.setDefaultButton(btn_si)
+        caja.exec()
+        return caja.clickedButton() is btn_si
 
     def _actualizar_desde_header(self):
         data = getattr(self, "_update_info", None)
@@ -1550,21 +1557,52 @@ class MainWindow(QMainWindow):
             nombre = os.path.basename(exe)
             nuevo = os.path.join(directorio, "_nueva_" + nombre)
             shutil.move(ruta, nuevo)
+
             bat = os.path.join(directorio, "_actualizar.bat")
+            pid = os.getpid()
             contenido = (
                 "@echo off\r\n"
                 f'cd /d "{directorio}"\r\n'
+                "set LOG=_actualizar.log\r\n"
+                "echo [%date% %time%] Iniciando actualizacion > %LOG%\r\n"
                 ":espera\r\n"
-                f'tasklist /fi "IMAGENAME eq {nombre}" 2>nul | find /i "{nombre}" >nul\r\n'
-                "if %errorlevel%==0 ( timeout /t 1 /nobreak >nul & goto espera )\r\n"
-                f'move /y "{nuevo}" "{exe}"\r\n'
+                f'tasklist /fi "PID eq {pid}" 2>nul | find /i "{pid}" >nul\r\n'
+                "if not errorlevel 1 (\r\n"
+                "    timeout /t 1 /nobreak >nul\r\n"
+                "    goto espera\r\n"
+                ")\r\n"
+                "set intentos=0\r\n"
+                ":mover\r\n"
+                f'move /y "{nuevo}" "{exe}" >nul 2>&1\r\n'
+                "if not errorlevel 1 goto lanzar\r\n"
+                "set /a intentos+=1\r\n"
+                "if %intentos% geq 15 goto lanzar\r\n"
+                "timeout /t 1 /nobreak >nul\r\n"
+                "goto mover\r\n"
+                ":lanzar\r\n"
+                f'if exist "{nuevo}" echo [%date% %time%] No se pudo reemplazar >> %LOG%\r\n'
+                "echo [%date% %time%] Lanzando aplicacion >> %LOG%\r\n"
                 f'start "" "{exe}"\r\n'
                 'del "%~f0"\r\n'
             )
-            with open(bat, "w") as archivo:
-                archivo.write(contenido)
+            try:
+                with open(bat, "w", encoding="mbcs") as archivo:
+                    archivo.write(contenido)
+            except UnicodeEncodeError:
+                with open(bat, "w", encoding="utf-8") as archivo:
+                    archivo.write(contenido)
+
+            # El nuevo .exe también es un onefile de PyInstaller: se lanza con
+            # un entorno limpio para que extraiga su propia carpeta _MEI.
+            entorno = entorno_sin_pyinstaller()
+
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen(["cmd", "/c", bat], shell=False, creationflags=flags)
+            subprocess.Popen(
+                ["cmd", "/c", bat],
+                shell=False,
+                creationflags=flags,
+                env=entorno,
+            )
             QMessageBox.information(
                 self,
                 "Actualización",
