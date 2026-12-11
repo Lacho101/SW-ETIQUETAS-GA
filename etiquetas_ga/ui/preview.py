@@ -101,13 +101,72 @@ class EtiquetaPreview(QWidget):
         if has_cod and not has_desc and not has_precio and not has_ubicacion:
             bh = int(ph * 0.50)  # solo código → barras más altas
 
+        def _partir_preview(texto: str, fm: QFontMetrics, max_w: int, max_lineas: int = 2) -> list[str]:
+            t = " ".join(str(texto or "").split())
+            if not t:
+                return []
+            if fm.horizontalAdvance(t) <= max_w:
+                return [t]
+            palabras = t.split(" ")
+            lineas: list[str] = []
+            actual = ""
+            i = 0
+            while i < len(palabras):
+                palabra = palabras[i]
+                candidato = palabra if not actual else f"{actual} {palabra}"
+                if fm.horizontalAdvance(candidato) <= max_w:
+                    actual = candidato
+                    i += 1
+                    continue
+                if actual:
+                    lineas.append(actual)
+                    actual = ""
+                    if len(lineas) == max_lineas - 1:
+                        break
+                    continue
+                cortada = palabra
+                while cortada and fm.horizontalAdvance(cortada) > max_w:
+                    cortada = cortada[:-1]
+                if not cortada:
+                    cortada = palabra[:1]
+                lineas.append(cortada)
+                restante = palabra[len(cortada):].strip()
+                palabras[i] = restante if restante else ""
+                if not palabras[i]:
+                    i += 1
+                if len(lineas) == max_lineas - 1:
+                    actual = ""
+                    break
+            if len(lineas) < max_lineas:
+                resto = actual
+                if i < len(palabras):
+                    sobrante = " ".join(p for p in palabras[i:] if p).strip()
+                    resto = (f"{resto} {sobrante}").strip() if resto else sobrante
+                if resto:
+                    if fm.horizontalAdvance(resto) > max_w:
+                        while resto and fm.horizontalAdvance(resto + "..") > max_w:
+                            resto = resto[:-1].rstrip()
+                        resto = (resto + "..") if resto else ".."
+                    lineas.append(resto)
+            elif lineas:
+                sobrante = " ".join(p for p in palabras[i:] if p).strip()
+                if sobrante or fm.horizontalAdvance(lineas[-1]) > max_w:
+                    ultimo = lineas[-1]
+                    while ultimo and fm.horizontalAdvance(ultimo + "..") > max_w:
+                        ultimo = ultimo[:-1].rstrip()
+                    lineas[-1] = (ultimo + "..") if ultimo else ".."
+            return lineas[:max_lineas]
+
+        max_text_w = int(pw * 0.92)
+        desc_lineas = _partir_preview(desc, fm_bold, max_text_w, max_lineas=2) if has_desc else []
+
         # ── Calcular altura total del bloque de contenido ─────────────────────
         # El precio se dibuja fijo abajo a la derecha para no encimar contenido.
         bloques_h = []
-        if has_desc:
-            bloques_h.append(fm_small.height())
+        if has_desc and desc_lineas:
+            bloques_h.append(fm_bold.height() * len(desc_lineas))
         if has_cod:
-            bloques_h.append(bh + int(GAP * 0.4) + fm_bold.height())
+            bloques_h.append(bh + int(GAP * 0.4) + fm_small.height())
         if has_ubicacion:
             bloques_h.append(fm_small.height())
 
@@ -116,14 +175,15 @@ class EtiquetaPreview(QWidget):
         # ── Punto de inicio (top del bloque, centrado en etiqueta) ────────────
         y_cursor = int(oy + (ph - total_h) / 2) if bloques_h else int(oy + ph / 2)
 
-        if has_desc:
-            painter.setFont(f_small)
-            painter.setPen(QColor("#555"))
-            tdesc = desc if len(desc) <= 30 else desc[:28] + ".."
-            tx = int(cx - fm_small.horizontalAdvance(tdesc) / 2)
-            ty = y_cursor + fm_small.ascent()
-            painter.drawText(tx, ty, tdesc)
-            y_cursor += fm_small.height() + GAP
+        if has_desc and desc_lineas:
+            painter.setFont(f_bold)
+            painter.setPen(QColor("#111"))
+            for linea in desc_lineas:
+                tx = int(cx - fm_bold.horizontalAdvance(linea) / 2)
+                ty = y_cursor + fm_bold.ascent()
+                painter.drawText(tx, ty, linea)
+                y_cursor += fm_bold.height()
+            y_cursor += GAP
 
         if has_cod:
             # Barras
@@ -135,12 +195,12 @@ class EtiquetaPreview(QWidget):
                 painter.drawRect(bar_x + i, y_cursor, w, bh)
             y_cursor += bh + int(GAP * 0.4)
             # Texto del código
-            painter.setFont(f_bold)
-            painter.setPen(QColor("#111"))
-            tx = int(cx - fm_bold.horizontalAdvance(cod) / 2)
-            ty = y_cursor + fm_bold.ascent()
+            painter.setFont(f_small)
+            painter.setPen(QColor("#333"))
+            tx = int(cx - fm_small.horizontalAdvance(cod) / 2)
+            ty = y_cursor + fm_small.ascent()
             painter.drawText(tx, ty, cod)
-            y_cursor += fm_bold.height() + GAP
+            y_cursor += fm_small.height() + GAP
 
         if has_ubicacion:
             painter.setFont(f_small)

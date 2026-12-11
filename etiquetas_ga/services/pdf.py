@@ -36,6 +36,65 @@ def generar_pdf(
     canvas.save()
 
 
+
+def _partir_lineas(canvas, texto: str, fuente: str, tam: int, max_w: float, max_lineas: int = 2) -> list[str]:
+    t = " ".join(str(texto or "").split())
+    if not t:
+        return []
+    if canvas.stringWidth(t, fuente, tam) <= max_w:
+        return [t]
+
+    palabras = t.split(" ")
+    lineas: list[str] = []
+    actual = ""
+    i = 0
+    while i < len(palabras):
+        palabra = palabras[i]
+        candidato = palabra if not actual else f"{actual} {palabra}"
+        if canvas.stringWidth(candidato, fuente, tam) <= max_w:
+            actual = candidato
+            i += 1
+            continue
+        if actual:
+            lineas.append(actual)
+            actual = ""
+            if len(lineas) == max_lineas - 1:
+                break
+            continue
+        # Palabra larga sin espacios: cortar por caracteres.
+        cortada = palabra
+        while cortada and canvas.stringWidth(cortada, fuente, tam) > max_w:
+            cortada = cortada[:-1]
+        if not cortada:
+            cortada = palabra[:1]
+        lineas.append(cortada)
+        restante = palabra[len(cortada):].strip()
+        palabras[i] = restante if restante else ""
+        if not palabras[i]:
+            i += 1
+        if len(lineas) == max_lineas - 1:
+            actual = ""
+            break
+
+    if len(lineas) < max_lineas:
+        resto = actual
+        if i < len(palabras):
+            sobrante = " ".join(p for p in palabras[i:] if p).strip()
+            resto = (f"{resto} {sobrante}").strip() if resto else sobrante
+        if resto:
+            if canvas.stringWidth(resto, fuente, tam) > max_w:
+                while resto and canvas.stringWidth(resto + "..", fuente, tam) > max_w:
+                    resto = resto[:-1].rstrip()
+                resto = (resto + "..") if resto else ".."
+            lineas.append(resto)
+    elif lineas:
+        sobrante = " ".join(p for p in palabras[i:] if p).strip()
+        if sobrante or (len(lineas) == max_lineas and canvas.stringWidth(lineas[-1], fuente, tam) > max_w):
+            ultimo = lineas[-1]
+            while ultimo and canvas.stringWidth(ultimo + "..", fuente, tam) > max_w:
+                ultimo = ultimo[:-1].rstrip()
+            lineas[-1] = (ultimo + "..") if ultimo else ".."
+    return lineas[:max_lineas]
 def _dibujar(
     canvas,
     etiqueta: Etiqueta,
@@ -58,10 +117,14 @@ def _dibujar(
 
     cx = LABEL_W / 2
     GAP = 1.2 * mm
+    margen_h = 1.5 * mm
+    max_w = LABEL_W - 2 * margen_h
 
     # -- Alturas de cada bloque ------------------------------------------------
     # drawCentredString usa baseline; necesitamos espacio real = fuente * 1.2
-    h_desc = (tam1 * mm * 0.5) if has_desc else 0
+    line_h_desc = (tam1 * mm * 0.5)
+    desc_lineas = _partir_lineas(canvas, desc, bold, tam1, max_w, max_lineas=2) if has_desc else []
+    h_desc = (line_h_desc * len(desc_lineas)) if desc_lineas else 0
     h_bc = 5.5 * mm if has_cod else 0  # alto de las barras
     h_cod_txt = (tam1 * mm * 0.45) if has_cod else 0  # texto bajo las barras
     h_ubicacion = (tam1 * mm * 0.5) if has_ubicacion else 0
@@ -69,7 +132,7 @@ def _dibujar(
     # El precio se dibuja fijo en la esquina inferior derecha (mismo tamano),
     # fuera del flujo centrado para no encimar/expandir el contenido.
     bloques = []
-    if has_desc:
+    if has_desc and desc_lineas:
         bloques.append(h_desc)
     if has_cod:
         bloques.append(h_bc + h_cod_txt)
@@ -82,12 +145,11 @@ def _dibujar(
     y_top = (LABEL_H / 2 + total_h / 2) if bloques else (LABEL_H / 2)  # ReportLab: y crece hacia arriba
     cursor = y_top
 
-    if has_desc:
-        canvas.setFont(normal, tam1)
-        if len(desc) > 30:
-            desc = desc[:28] + ".."
-        # drawCentredString en ReportLab dibuja sobre la línea base
-        canvas.drawCentredString(cx, cursor - h_desc * 0.8, desc)
+    if has_desc and desc_lineas:
+        canvas.setFont(bold, tam1)
+        for i, linea in enumerate(desc_lineas):
+            y = cursor - (i * line_h_desc) - (line_h_desc * 0.8)
+            canvas.drawCentredString(cx, y, linea)
         cursor -= h_desc + GAP
 
     if has_cod:
@@ -104,10 +166,10 @@ def _dibujar(
             bar_w = min(1.2, 1.2 * (available / bars_w)) if bars_w > 0 else 1.2
             bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w)
             bc.drawOn(canvas, cx - bc.width / 2.0, cursor - h_bc)
-            canvas.setFont(bold, tam1)
+            canvas.setFont(normal, tam1)
             canvas.drawCentredString(cx, cursor - h_bc - h_cod_txt * 0.9, cod)
         except Exception:
-            canvas.setFont(bold, tam2)
+            canvas.setFont(normal, tam1)
             canvas.drawCentredString(cx, cursor - h_bc, f"ERR: {cod}")
         cursor -= h_bc + h_cod_txt + GAP
 

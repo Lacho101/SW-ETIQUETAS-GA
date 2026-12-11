@@ -4,7 +4,7 @@ Aplicación de escritorio (PyQt6) para generar e imprimir etiquetas de ubicació
 de **51,20 × 25,00 mm (EVA58)** desde datos manuales, por serie, desde Excel o
 desde las recepciones de **Odoo 18**.
 
-La versión actual es la **3.1.1** y mantiene el mismo ejecutable, la misma
+La versión actual es la **3.1.2** y mantiene el mismo ejecutable, la misma
 configuración y el flujo de actualización por GitHub Releases de versiones
 anteriores.
 
@@ -70,7 +70,7 @@ SW-ETIQUETAS-GA/
 | --- | --- |
 | `core/models.py` | Modelo `Etiqueta`, normalización y expansión por cantidad. |
 | `core/series.py` | Cálculo de rangos `prefijo.n2.n3.n4`. |
-| `core/version.py` | Comparación segura de versiones (`v3.1.1`). |
+| `core/version.py` | Comparación segura de versiones (`v3.1.2`). |
 | `services/pdf.py` | Composición y centrado de los bloques en el PDF. |
 | `services/excel.py` | Cabeceras, autodetección de columnas y extracción de filas. |
 | `services/odoo.py` | Cliente XML-RPC/JSON-RPC, recepciones y líneas con ubicación. |

@@ -615,14 +615,14 @@ class MainWindow(QMainWindow):
         gl.addWidget(QLabel("Tam 1:"), 2, 2)
         self.sb_tam1 = QSpinBox()
         self.sb_tam1.setRange(5, 20)
-        self.sb_tam1.setValue(7)
+        self.sb_tam1.setValue(9)  # +30% por defecto para línea de producto
         self.sb_tam1.valueChanged.connect(self._actualizar_preview)
         gl.addWidget(self.sb_tam1, 2, 3)
 
         gl.addWidget(QLabel("Tam 2:"), 2, 4)
         self.sb_tam2 = QSpinBox()
         self.sb_tam2.setRange(6, 36)
-        self.sb_tam2.setValue(12)
+        self.sb_tam2.setValue(18)  # +50% por defecto para precio
         self.sb_tam2.valueChanged.connect(self._actualizar_preview)
         gl.addWidget(self.sb_tam2, 2, 5)
 
@@ -1451,8 +1451,8 @@ class MainWindow(QMainWindow):
         n = len(etiquetas)
         copias = self.sb_copias.value() if hasattr(self, "sb_copias") else 1
         fuente = self.cb_fuente.currentText() if hasattr(self, "cb_fuente") else "Arial"
-        tam1 = self.sb_tam1.value() if hasattr(self, "sb_tam1") else 7
-        tam2 = self.sb_tam2.value() if hasattr(self, "sb_tam2") else 12
+        tam1 = self.sb_tam1.value() if hasattr(self, "sb_tam1") else 9
+        tam2 = self.sb_tam2.value() if hasattr(self, "sb_tam2") else 18
         flags = self._get_flags()
 
         if n == 0:
@@ -1638,8 +1638,8 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.cb_fuente.setCurrentIndex(idx)
 
-        self.sb_tam1.setValue(cfg.get("tam_linea1", 7))
-        self.sb_tam2.setValue(cfg.get("tam_linea2", 12))
+        self.sb_tam1.setValue(cfg.get("tam_linea1", 9))
+        self.sb_tam2.setValue(cfg.get("tam_linea2", 18))
         self.sb_copias.setValue(cfg.get("copias", 1))
         self.chk_abrir.setChecked(cfg.get("abrir_pdf", True))
         self.chk_update.setChecked(cfg.get("auto_update", True))

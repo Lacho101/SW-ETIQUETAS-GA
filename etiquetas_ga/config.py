@@ -15,8 +15,8 @@ from typing import Any, Mapping
 
 DEFAULT_CFG: dict[str, Any] = {
     "fuente": "Helvetica",
-    "tam_linea1": 7,
-    "tam_linea2": 12,
+    "tam_linea1": 9,
+    "tam_linea2": 18,
     "copias": 1,
     "abrir_pdf": True,
     "auto_update": True,
