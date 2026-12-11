@@ -139,12 +139,12 @@ def _precio_con_impuestos(precio: float, impuestos: list[dict] | None) -> float:
             continue
         tipo = str(impuesto.get("amount_type") or "").lower()
         monto = _numero(impuesto.get("amount"))
-        # En Odoo el caso com?n es amount_type='percent' (IVA).
+        # En Odoo el caso común es amount_type='percent' (IVA).
         if tipo == "percent" or (not tipo and "amount" in impuesto):
             porcentajes += monto
         elif tipo in ("division", "fixed"):
             # Casos no porcentuales: no se aplican como % sobre base.
-            # fixed se ignora aqu? para evitar inflar por unidad sin contexto.
+            # fixed se ignora aquí para evitar inflar por unidad sin contexto.
             continue
     if porcentajes:
         total = base * (1 + (porcentajes / 100.0))
@@ -1116,7 +1116,7 @@ class OdooClient:
                 continue
 
             impuestos = [impuestos_por_id[i] for i in _ids(fila.get("taxes_id")) if i in impuestos_por_id]
-            # Si el impuesto ya est? incluido en precio, no lo sumamos otra vez.
+            # Si el impuesto ya está incluido en precio, no lo sumamos otra vez.
             if any(bool(imp.get("price_include")) for imp in impuestos):
                 total = base
             else:
@@ -1126,37 +1126,146 @@ class OdooClient:
         return precios
 
     def _ubicaciones_para_productos(self, ids_productos: list[int]) -> dict[int, str]:
-        """Obtiene una ubicación sugerida por producto desde stock.quant."""
+        """Obtiene ubicación por producto: regla de almacenamiento > disponibilidad > sin ubicación."""
         if not ids_productos:
             return {}
+        ids: list[int] = []
+        for valor in ids_productos:
+            try:
+                pid = int(valor)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0 and pid not in ids:
+                ids.append(pid)
+        if not ids:
+            return {}
 
-        campos_quant = self._campos_modelo_opcional("stock.quant")
-        if not campos_quant or "product_id" not in campos_quant or "location_id" not in campos_quant:
+        resultado: dict[int, str] = {}
+
+        # 1) Regla de almacenamiento del producto (putaway rule).
+        for pid, ubicacion in self._ubicaciones_por_putaway(ids).items():
+            if ubicacion:
+                resultado[pid] = ubicacion
+
+        # 2) Donde hay disponibilidad (stock interno con cantidad disponible).
+        faltantes = [pid for pid in ids if not resultado.get(pid)]
+        if faltantes:
+            for pid, ubicacion in self._ubicaciones_por_disponibilidad(faltantes).items():
+                if pid not in resultado and ubicacion:
+                    resultado[pid] = ubicacion
+
+        # 3) Sin ubicación registrada.
+        for pid in ids:
+            if not resultado.get(pid):
+                resultado[pid] = "Sin ubicación registrada"
+        return resultado
+
+    def _ubicaciones_por_putaway(self, ids_productos: list[int]) -> dict[int, str]:
+        campos = self._campos_modelo_opcional("stock.putaway.rule")
+        if not campos or "product_id" not in campos:
+            return {}
+
+        # Odoo 18: location_in_id = "When arrives in", location_out_id = "Store to/sub-location".
+        # Priorizamos destino de almacenamiento (out/dest) y luego entrada.
+        candidatos_dest = [c for c in ("location_out_id", "location_in_id", "location_dest_id", "location_id") if c in campos]
+        if not candidatos_dest:
             return {}
 
         dominio: list[Any] = [("product_id", "in", ids_productos)]
-        if "location_id.usage" in campos_quant or True:
-            # Uso interno; si el servidor no acepta dotted domain, se filtra después.
-            pass
-        campos_lectura = ["product_id", "location_id"]
-        if "quantity" in campos_quant:
-            campos_lectura.append("quantity")
-        elif "qty" in campos_quant:
-            campos_lectura.append("qty")
-        if "available_quantity" in campos_quant:
-            campos_lectura.append("available_quantity")
-
-        kwargs: dict[str, Any] = {"fields": campos_lectura, "limit": max(200, len(ids_productos) * 5)}
-        if "quantity" in campos_quant:
-            kwargs["order"] = "quantity desc"
-
+        campos_lectura = ["product_id"] + [c for c in candidatos_dest if c != "product_id"]
+        if "sequence" in campos:
+            campos_lectura.append("sequence")
+        kwargs: dict[str, Any] = {"fields": campos_lectura, "limit": max(200, len(ids_productos) * 10)}
+        if "sequence" in campos:
+            kwargs["order"] = "sequence asc, id asc"
         try:
-            quants = self._ejecutar("stock.quant", "search_read", [dominio], kwargs)
+            reglas = self._ejecutar("stock.putaway.rule", "search_read", [dominio], kwargs)
         except OdooError:
             return {}
 
         resultado: dict[int, str] = {}
+        for regla in reglas or []:
+            if not isinstance(regla, dict):
+                continue
+            ref_producto = regla.get("product_id")
+            if not (isinstance(ref_producto, (list, tuple)) and ref_producto):
+                continue
+            try:
+                pid = int(ref_producto[0])
+            except (TypeError, ValueError):
+                continue
+            if pid <= 0 or pid in resultado:
+                continue
+
+            ubicacion = ""
+            # Preferir destino explícito (Store to), luego la ubicación de entrada.
+            for campo_dest in ("location_out_id", "location_dest_id", "location_in_id", "location_id"):
+                if campo_dest not in campos:
+                    continue
+                nombre = _many2one(regla.get(campo_dest))
+                if nombre and not self._es_ubicacion_excluida(nombre):
+                    ubicacion = nombre
+                    if campo_dest in ("location_out_id", "location_dest_id"):
+                        break
+            if ubicacion:
+                resultado[pid] = ubicacion
+        return resultado
+
+    def _ubicaciones_por_disponibilidad(self, ids_productos: list[int]) -> dict[int, str]:
+        campos_quant = self._campos_modelo_opcional("stock.quant")
+        if not campos_quant or "product_id" not in campos_quant or "location_id" not in campos_quant:
+            return {}
+
+        # Priorizar disponibilidad real (available_quantity), luego quantity.
+        campo_cantidad = None
+        for candidato in ("available_quantity", "quantity", "qty"):
+            if candidato in campos_quant:
+                campo_cantidad = candidato
+                break
+
+        dominio_base: list[Any] = [("product_id", "in", ids_productos)]
+        if campo_cantidad:
+            dominio_base.append((campo_cantidad, ">", 0))
+
+        campos_lectura = ["product_id", "location_id"]
+        if campo_cantidad:
+            campos_lectura.append(campo_cantidad)
+        if "location_id.usage" in campos_quant:
+            campos_lectura.append("location_id.usage")
+
+        kwargs: dict[str, Any] = {"fields": campos_lectura, "limit": max(200, len(ids_productos) * 10)}
+        if campo_cantidad:
+            kwargs["order"] = f"{campo_cantidad} desc, id desc"
+
+        quants = None
+        dominio_interno = list(dominio_base) + [("location_id.usage", "=", "internal")]
+        try:
+            quants = self._ejecutar("stock.quant", "search_read", [dominio_interno], kwargs)
+        except OdooError:
+            # Fallback: sin filtro por usage en dominio (algunos servidores no aceptan dotted domain)
+            try:
+                quants = self._ejecutar("stock.quant", "search_read", [dominio_base], kwargs)
+            except OdooError:
+                return {}
+
+        ids_ubicaciones: list[int] = []
         for quant in quants or []:
+            if not isinstance(quant, dict):
+                continue
+            ref_ubicacion = quant.get("location_id")
+            if isinstance(ref_ubicacion, (list, tuple)) and ref_ubicacion:
+                try:
+                    loc_id = int(ref_ubicacion[0])
+                except (TypeError, ValueError):
+                    continue
+                if loc_id > 0 and loc_id not in ids_ubicaciones:
+                    ids_ubicaciones.append(loc_id)
+        ubicaciones_info = self._ubicaciones_info(ids_ubicaciones)
+
+        resultado: dict[int, str] = {}
+        for quant in quants or []:
+            if not isinstance(quant, dict):
+                continue
             ref_producto = quant.get("product_id")
             if not (isinstance(ref_producto, (list, tuple)) and ref_producto):
                 continue
@@ -1164,18 +1273,89 @@ class OdooClient:
                 producto_id = int(ref_producto[0])
             except (TypeError, ValueError):
                 continue
-            if producto_id in resultado:
+            if producto_id <= 0 or producto_id in resultado:
                 continue
+
             ref_ubicacion = quant.get("location_id")
-            ubicacion = _many2one(ref_ubicacion)
-            if not ubicacion:
+            loc_id = 0
+            if isinstance(ref_ubicacion, (list, tuple)) and ref_ubicacion:
+                try:
+                    loc_id = int(ref_ubicacion[0])
+                except (TypeError, ValueError):
+                    loc_id = 0
+            info = ubicaciones_info.get(loc_id, {})
+            usage = str(info.get("usage") or "").strip().lower()
+            nombre = str(
+                info.get("complete_name")
+                or info.get("display_name")
+                or info.get("name")
+                or _many2one(ref_ubicacion)
+                or ""
+            ).strip()
+            if not nombre:
                 continue
-            # Evitar ubicaciones virtuales obvias cuando venga el nombre completo.
-            nombre_bajo = ubicacion.casefold()
-            if "inventory adjustment" in nombre_bajo:
+            if usage and usage != "internal":
                 continue
-            resultado[producto_id] = ubicacion
+            if self._es_ubicacion_excluida(nombre):
+                continue
+            resultado[producto_id] = nombre
         return resultado
+
+    def _ubicaciones_info(self, ids_ubicaciones: list[int]) -> dict[int, dict]:
+        ids: list[int] = []
+        for valor in ids_ubicaciones or []:
+            try:
+                loc_id = int(valor)
+            except (TypeError, ValueError):
+                continue
+            if loc_id > 0 and loc_id not in ids:
+                ids.append(loc_id)
+        if not ids:
+            return {}
+        campos = self._campos_modelo_opcional("stock.location")
+        if not campos:
+            return {}
+        campos_lectura = [c for c in ("complete_name", "display_name", "name", "usage") if c in campos]
+        if not campos_lectura:
+            campos_lectura = ["id"]
+        try:
+            datos = self._ejecutar("stock.location", "read", [ids, campos_lectura])
+        except OdooError:
+            return {}
+        info: dict[int, dict] = {}
+        for fila in datos or []:
+            if not isinstance(fila, dict) or not fila.get("id"):
+                continue
+            try:
+                info[int(fila["id"])] = fila
+            except (TypeError, ValueError):
+                continue
+        return info
+
+    def _es_ubicacion_excluida(self, nombre: str) -> bool:
+        texto = str(nombre or "").strip().casefold()
+        if not texto:
+            return True
+        patrones = (
+            "partner",
+            "partners",
+            "customer",
+            "customers",
+            "cliente",
+            "clientes",
+            "vendor",
+            "vendors",
+            "supplier",
+            "suppliers",
+            "proveedor",
+            "proveedores",
+            "inventory adjustment",
+            "ajuste de inventario",
+            "virtual",
+            "my company",
+        )
+        return any(p in texto for p in patrones)
+
 
 
 def _mensaje_fault(fault: xmlrpc.client.Fault) -> str:

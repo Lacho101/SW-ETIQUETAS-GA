@@ -11,7 +11,7 @@ LABEL_W = LABEL_W_MM * mm
 LABEL_H = LABEL_H_MM * mm
 
 # ── Versión y actualizaciones ─────────────────────────────────────────────────
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 GITHUB_REPO = "Lacho101/SW-ETIQUETAS-GA"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

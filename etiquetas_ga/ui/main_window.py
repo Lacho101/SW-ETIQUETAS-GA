@@ -514,10 +514,10 @@ class MainWindow(QMainWindow):
         hl_attrs.setContentsMargins(0, 0, 0, 0)
         hl_attrs.addWidget(QLabel("Imprimir en etiqueta:"))
         self.chk_odoo_desc = QCheckBox("Producto")
-        self.chk_odoo_cod = QCheckBox("C?digo")
-        self.chk_odoo_ubic = QCheckBox("Ubicaci?n")
+        self.chk_odoo_cod = QCheckBox("Código")
+        self.chk_odoo_ubic = QCheckBox("Ubicación")
         self.chk_odoo_precio = QCheckBox("Precio")
-        # Por defecto: Producto y C?digo marcados; Ubicaci?n/Precio desmarcados pero habilitables
+        # Por defecto: Producto y Código marcados; Ubicación/Precio desmarcados pero habilitables
         self.chk_odoo_desc.setChecked(True)
         self.chk_odoo_cod.setChecked(True)
         self.chk_odoo_ubic.setChecked(False)

@@ -563,7 +563,7 @@ def test_buscar_productos_mapea_campos_y_ubicacion():
         def _ejecutar(self, modelo, metodo, args=None, kwargs=None):
             if modelo == "product.product" and metodo == "search_read":
                 assert kwargs["limit"] == 80
-                # dominio debe incluir activo y b?squeda
+                # dominio debe incluir activo y búsqueda
                 dominio = args[0]
                 assert ("active", "=", True) in dominio
                 return [
