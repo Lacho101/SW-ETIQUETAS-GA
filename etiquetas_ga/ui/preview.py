@@ -82,28 +82,32 @@ class EtiquetaPreview(QWidget):
             painter.end()
             return
 
-        GAP = max(1, int(ph * 0.025))
+        GAP = max(1, int(ph * 0.02))
 
-        # Fuentes (preview): legibles pero sin encimar
-        tam_precio = max(self._tam2, 18)
+        # Fuentes (preview): solo precio un poco más grande (sin tocar layout del código)
+        tam_precio = max(10, int(round(self._tam2 * 1.30)))
+        tam_precio_layout = max(10, int(round(self._tam2 * 1.20)))  # reserva estable para no achicar barras
         tam_ubic = max(5, min(self._tam1, 8))
         f_small = QFont(font_family, int(self._tam1 * self.SCALE * 0.34))
         f_bold = QFont(font_family, int(self._tam1 * self.SCALE * 0.34), QFont.Weight.Bold)
         f_price = QFont(font_family, int(tam_precio * self.SCALE * 0.33), QFont.Weight.Bold)
+        f_price_layout = QFont(font_family, int(tam_precio_layout * self.SCALE * 0.33), QFont.Weight.Bold)
         f_ubic = QFont(font_family, int(tam_ubic * self.SCALE * 0.33))
         fm_small = QFontMetrics(f_small)
         fm_bold = QFontMetrics(f_bold)
         fm_price = QFontMetrics(f_price)
+        fm_price_layout = QFontMetrics(f_price_layout)
         fm_ubic = QFontMetrics(f_ubic)
 
         margen = max(2, int(pw * 0.03))
         max_text_w = int(pw - margen * 2)
-        bottom_pad = max(2, int(ph * 0.03))
-        top_limit = oy + max(2, int(ph * 0.03))
+        bottom_pad = max(1, int(ph * 0.02))
+        top_limit = oy + max(1, int(ph * 0.02))
 
         bottom_h = 0
         if has_precio:
-            bottom_h = max(bottom_h, fm_price.height())
+            # reservar con tamaño base para no reducir el área del código de barras
+            bottom_h = max(bottom_h, fm_price_layout.height())
         if has_ubicacion:
             bottom_h = max(bottom_h, fm_ubic.height())
         bottom_reserved = (bottom_h + 2) if bottom_h else 0
@@ -168,18 +172,20 @@ class EtiquetaPreview(QWidget):
         desc_lineas = _partir_preview(desc, fm_bold, max_text_w, max_lineas=2) if has_desc else []
 
         # Layout central (descripcion + barras + codigo). Sin encimar fila inferior.
-        bw = int(pw * 0.90)
+        all_on = has_desc and has_cod and has_precio and has_ubicacion
+        bw = int(pw * (0.97 if all_on else 0.92))
         h_desc = fm_bold.height() * len(desc_lineas) if desc_lineas else 0
         h_cod_txt = fm_small.height() if has_cod else 0
         gap_desc = GAP if (has_desc and desc_lineas and has_cod) else 0
-        gap_cod_txt = max(1, int(GAP * 0.2)) if has_cod else 0
+        gap_cod_txt = max(1, int(GAP * 0.15)) if has_cod else 0
         disponible = max(0, (bottom_limit - top_limit) - h_desc - gap_desc - h_cod_txt - gap_cod_txt)
 
         if has_cod:
-            bh = min(int(ph * 0.50), disponible)
-            bh = max(int(ph * 0.22), bh) if disponible >= int(ph * 0.22) else max(8, disponible)
+            # Barras mas altas (prioridad visual/escaneo)
+            bh = min(int(ph * 0.68), disponible)
+            bh = max(int(ph * 0.38), bh) if disponible >= int(ph * 0.38) else max(12, disponible)
             if has_cod and not has_desc and not has_precio and not has_ubicacion:
-                bh = max(bh, min(int(ph * 0.62), disponible))
+                bh = max(bh, min(int(ph * 0.76), disponible))
         else:
             bh = 0
 

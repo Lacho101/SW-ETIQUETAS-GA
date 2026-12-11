@@ -116,36 +116,45 @@ def _dibujar(
     has_ubicacion = flags.get("ubicacion", True) and bool(ubicacion)
 
     cx = LABEL_W / 2
-    GAP = 0.8 * mm
-    margen_h = 1.0 * mm
+    GAP = 0.5 * mm
+    all_on = has_desc and has_cod and has_precio and has_ubicacion
+    # Cuando todas las opciones están activas, dar más ancho al código de barras.
+    margen_h = 0.4 * mm if all_on else 0.8 * mm
     max_w = LABEL_W - 2 * margen_h
 
-    # Precio mas grande en etiqueta (sin cambiar configuracion guardada).
-    tam_precio = max(tam2, 24)
+    # Precio: un poco más grande, sin reducir espacio del código de barras.
+    tam_precio = max(10, int(round(tam2 * 1.30)))
+    tam_precio_layout = max(10, int(round(tam2 * 1.20)))  # reserva estable
     tam_ubic = max(5, min(tam1, 8))
 
     # Fila inferior fija: ubicacion izquierda / precio derecha.
     h_bottom = 0.0
     if has_precio:
-        h_bottom = max(h_bottom, tam_precio * mm * 0.48)
+        # Reserva estable para no quitar altura al código de barras.
+        h_bottom = max(h_bottom, tam_precio_layout * mm * 0.45)
     if has_ubicacion:
-        h_bottom = max(h_bottom, tam_ubic * mm * 0.55)
-    bottom_y = 0.8 * mm
-    top_limit = LABEL_H - 0.8 * mm
-    bottom_limit = bottom_y + (h_bottom + (0.6 * mm if h_bottom else 0))
+        h_bottom = max(h_bottom, tam_ubic * mm * 0.50)
+    bottom_y = 0.6 * mm
+    top_limit = LABEL_H - 0.6 * mm
+    bottom_limit = bottom_y + (h_bottom + (0.2 * mm if h_bottom else 0))
 
     # Descripcion (max 2 lineas).
-    line_h_desc = (tam1 * mm * 0.52)
+    line_h_desc = (tam1 * mm * 0.50)
     desc_lineas = _partir_lineas(canvas, desc, bold, tam1, max_w, max_lineas=2) if has_desc else []
     h_desc = (line_h_desc * len(desc_lineas)) if desc_lineas else 0
-    h_cod_txt = (max(5, tam1 - 1) * mm * 0.40) if has_cod else 0
+    h_cod_txt = (max(5, tam1 - 1) * mm * 0.34) if has_cod else 0
 
-    # Codigo de barras: usar el mayor alto posible para facilitar escaneo.
+    # Codigo de barras: grande para escaneo, respetando 2 lineas de producto.
     if has_cod:
         disponible = top_limit - bottom_limit - h_desc - (GAP if has_desc and desc_lineas else 0) - h_cod_txt
-        h_bc = max(6.5 * mm, min(10.5 * mm, disponible))
-        if disponible < 6.5 * mm:
-            h_bc = max(6.0 * mm, disponible)
+        # Dar espacio al nombre (2 lineas) y luego maximizar barras.
+        max_bc = 15.5 * mm if len(desc_lineas) >= 2 else 17.5 * mm
+        min_bc = 11.5 * mm if len(desc_lineas) >= 2 else 12.5 * mm
+        h_bc = min(max_bc, disponible)
+        if disponible >= min_bc:
+            h_bc = max(min_bc, h_bc)
+        else:
+            h_bc = max(7.5 * mm, disponible)
     else:
         h_bc = 0.0
 
@@ -160,7 +169,15 @@ def _dibujar(
     if total_h <= disponible_centro:
         y_top = bottom_limit + (disponible_centro + total_h) / 2
     else:
-        y_top = top_limit
+        overflow = total_h - disponible_centro
+        if has_cod:
+            h_bc = max(6.5 * mm, h_bc - overflow)
+            bloques = []
+            if has_desc and desc_lineas:
+                bloques.append(h_desc)
+            bloques.append(h_bc + h_cod_txt)
+            total_h = sum(bloques) + GAP * (len(bloques) - 1) if bloques else 0
+        y_top = bottom_limit + max(0.0, (disponible_centro + total_h) / 2)
     cursor = y_top
 
     if has_desc and desc_lineas:
@@ -174,7 +191,8 @@ def _dibujar(
     if has_cod:
         try:
             avail_w = LABEL_W - 2 * margen_h
-            bc = code128.Code128(cod, barHeight=h_bc, barWidth=0.9, quietZone=2)
+            quiet = 1 if all_on else 2
+            bc = code128.Code128(cod, barHeight=h_bc, barWidth=0.9, quietZone=quiet)
             lq, rq = bc.lquiet, bc.rquiet
             quiet_total = (lq + rq) if bc.quiet else 0
             bars_w = bc.width - quiet_total
@@ -182,11 +200,11 @@ def _dibujar(
             bar_w = (available / bars_w) if bars_w > 0 else 0.9
             # Mas grande = mejor lectura; limitar por si desborda por redondeo.
             bar_w = max(0.5, min(1.8, bar_w))
-            bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=2)
+            bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=quiet)
             if bc.width > avail_w and bc.width > 0:
                 scale = avail_w / bc.width
                 bar_w = max(0.4, bar_w * scale)
-                bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=2)
+                bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=quiet)
             bc.drawOn(canvas, cx - bc.width / 2.0, cursor - h_bc)
             canvas.setFont(normal, max(5, tam1 - 1))
             canvas.setFillColor(colors.HexColor("#333333"))
