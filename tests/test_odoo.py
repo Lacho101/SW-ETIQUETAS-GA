@@ -547,3 +547,54 @@ def test_estado_completado_no_es_pendiente():
 
     assert recepcion.pendiente is False
     assert recepcion.estado_legible == "Completada"
+
+def test_buscar_productos_mapea_campos_y_ubicacion():
+    class Fake(OdooClient):
+        def __init__(self):
+            super().__init__(OdooConfig("https://x", "db", "u", "p"))
+
+        def _campos_modelo(self, modelo):
+            if modelo == "product.product":
+                return {"display_name": {}, "barcode": {}, "default_code": {}, "active": {}, "name": {}}
+            if modelo == "stock.quant":
+                return {"product_id": {}, "location_id": {}, "quantity": {}}
+            return {}
+
+        def _ejecutar(self, modelo, metodo, args=None, kwargs=None):
+            if modelo == "product.product" and metodo == "search_read":
+                assert kwargs["limit"] == 80
+                # dominio debe incluir activo y b?squeda
+                dominio = args[0]
+                assert ("active", "=", True) in dominio
+                return [
+                    {"id": 1, "display_name": "Tornillo", "barcode": "7501", "default_code": "TOR-1"},
+                    {"id": 2, "display_name": "Tuerca", "barcode": "", "default_code": "TUE-2"},
+                ]
+            if modelo == "stock.quant" and metodo == "search_read":
+                return [
+                    {"product_id": [1, "Tornillo"], "location_id": [5, "WH/Stock/A1"], "quantity": 10},
+                    {"product_id": [2, "Tuerca"], "location_id": [6, "WH/Stock/B2"], "quantity": 3},
+                ]
+            return []
+
+    cliente = Fake()
+    res = cliente.buscar_productos("Tor")
+
+    assert len(res) == 2
+    assert res[0].nombre == "Tornillo"
+    assert res[0].codigo == "7501"
+    assert res[0].ubicacion == "WH/Stock/A1"
+    assert res[0].etiquetas == 1
+    assert res[0].seleccionado is False
+    assert res[1].codigo == "TUE-2"
+    assert res[1].ubicacion == "WH/Stock/B2"
+
+
+def test_buscar_productos_vacio_no_consulta():
+    class Fake(OdooClient):
+        def __init__(self):
+            super().__init__(OdooConfig("https://x", "db", "u", "p"))
+        def _ejecutar(self, *a, **k):
+            raise AssertionError("no debe consultar")
+
+    assert Fake().buscar_productos("   ") == []

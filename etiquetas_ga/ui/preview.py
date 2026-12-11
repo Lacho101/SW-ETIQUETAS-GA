@@ -102,6 +102,7 @@ class EtiquetaPreview(QWidget):
             bh = int(ph * 0.50)  # solo código → barras más altas
 
         # ── Calcular altura total del bloque de contenido ─────────────────────
+        # El precio se dibuja fijo abajo a la derecha para no encimar contenido.
         bloques_h = []
         if has_desc:
             bloques_h.append(fm_small.height())
@@ -109,13 +110,11 @@ class EtiquetaPreview(QWidget):
             bloques_h.append(bh + int(GAP * 0.4) + fm_bold.height())
         if has_ubicacion:
             bloques_h.append(fm_small.height())
-        if has_precio:
-            bloques_h.append(fm_price.height())
 
-        total_h = sum(bloques_h) + GAP * (len(bloques_h) - 1)
+        total_h = sum(bloques_h) + GAP * (len(bloques_h) - 1) if bloques_h else 0
 
         # ── Punto de inicio (top del bloque, centrado en etiqueta) ────────────
-        y_cursor = int(oy + (ph - total_h) / 2)
+        y_cursor = int(oy + (ph - total_h) / 2) if bloques_h else int(oy + ph / 2)
 
         if has_desc:
             painter.setFont(f_small)
@@ -156,8 +155,9 @@ class EtiquetaPreview(QWidget):
             ptxt = f"${precio}" if not precio.startswith("$") else precio
             painter.setFont(f_price)
             painter.setPen(QColor("#111"))
-            tx = int(cx - fm_price.horizontalAdvance(ptxt) / 2)
-            ty = y_cursor + fm_price.ascent()
+            margen = int(pw * 0.04)
+            tx = int(ox + pw - margen - fm_price.horizontalAdvance(ptxt))
+            ty = int(oy + ph - margen)
             painter.drawText(tx, ty, ptxt)
 
         painter.end()

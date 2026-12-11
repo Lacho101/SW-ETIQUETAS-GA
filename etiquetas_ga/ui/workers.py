@@ -76,3 +76,21 @@ class OdooLineasWorker(QObject):
             self.listo.emit(self.picking_id, lineas)
         except Exception as ex:
             self.fallo.emit(str(ex))
+
+
+class OdooProductosWorker(QObject):
+    listo = pyqtSignal(list)
+    fallo = pyqtSignal(str)
+
+    def __init__(self, config: dict, busqueda: str = ""):
+        super().__init__()
+        self.config = config
+        self.busqueda = busqueda
+
+    def run(self) -> None:
+        try:
+            cliente = OdooClient(OdooConfig(**self.config))
+            cliente.autenticar()
+            self.listo.emit(cliente.buscar_productos(self.busqueda))
+        except Exception as ex:
+            self.fallo.emit(str(ex))

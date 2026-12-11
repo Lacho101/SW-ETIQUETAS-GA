@@ -44,7 +44,7 @@ from ..core.models import Etiqueta
 from ..core.series import serie_desde_parametros
 from ..core.version import es_mas_nueva, normalizar_version
 from ..services import excel as excel_service
-from ..services.odoo import LineaRecepcion, Recepcion
+from ..services.odoo import LineaRecepcion, ProductoOdoo, Recepcion
 from ..services.pdf import generar_pdf
 from ..services.printing import (
     abrir_pdf,
@@ -61,6 +61,7 @@ from .workers import (
     CheckUpdateWorker,
     DescargaWorker,
     OdooLineasWorker,
+    OdooProductosWorker,
     OdooRecepcionesWorker,
 )
 
@@ -82,6 +83,8 @@ class MainWindow(QMainWindow):
         self._odoo_recepciones: list[Recepcion] = []
         self._recepcion_actual: Recepcion | None = None
         self._odoo_lineas: list[LineaRecepcion] = []
+        self._odoo_productos: list[ProductoOdoo] = []
+        self._odoo_modo: str = "ordenes"  # ordenes | productos
         self._odoo_loading = False
         self._odoo_actualizando = False
         self._odoo_thread: QThread | None = None
@@ -399,16 +402,38 @@ class MainWindow(QMainWindow):
         return grp
 
     def _input_odoo_group(self):
-        grp = QGroupBox("Recepciones de Odoo")
+        grp = QGroupBox("Odoo")
         vl = QVBoxLayout(grp)
 
-        # ── Estado de la conexión ─────────────────────────────────────────────
+        # ── Estado de la conexión ────────────────────────────────────────────────
         self.lbl_odoo_estado = QLabel("Odoo no configurado")
         self.lbl_odoo_estado.setWordWrap(True)
         self.lbl_odoo_estado.setStyleSheet("color:#666; font-size:11px;")
         vl.addWidget(self.lbl_odoo_estado)
 
-        # ── Búsqueda por nº de factura del proveedor ──────────────────────────
+        # ── Switch Órdenes / Productos ──────────────────────────────────────────
+        hl_modo = QHBoxLayout()
+        hl_modo.addWidget(QLabel("Consultar:"))
+        self.rb_odoo_ordenes = QRadioButton("Órdenes")
+        self.rb_odoo_productos = QRadioButton("Productos")
+        self.rb_odoo_ordenes.setChecked(True)
+        self.grp_odoo_modo = QButtonGroup(self)
+        self.grp_odoo_modo.addButton(self.rb_odoo_ordenes, 0)
+        self.grp_odoo_modo.addButton(self.rb_odoo_productos, 1)
+        self.rb_odoo_ordenes.toggled.connect(self._on_odoo_modo)
+        self.rb_odoo_productos.toggled.connect(self._on_odoo_modo)
+        hl_modo.addWidget(self.rb_odoo_ordenes)
+        hl_modo.addWidget(self.rb_odoo_productos)
+        hl_modo.addStretch()
+        vl.addLayout(hl_modo)
+
+
+
+        # ── Panel Órdenes (recepciones) ─────────────────────────────────────────
+        self.panel_odoo_ordenes = QWidget()
+        vl_ordenes = QVBoxLayout(self.panel_odoo_ordenes)
+        vl_ordenes.setContentsMargins(0, 0, 0, 0)
+
         hl_busqueda = QHBoxLayout()
         self.ed_odoo_busqueda = QLineEdit()
         self.ed_odoo_busqueda.setClearButtonEnabled(True)
@@ -423,16 +448,13 @@ class MainWindow(QMainWindow):
 
         hl_busqueda.addWidget(self.ed_odoo_busqueda, 1)
         hl_busqueda.addWidget(self.btn_odoo_buscar)
-        vl.addLayout(hl_busqueda)
+        vl_ordenes.addLayout(hl_busqueda)
 
-        # ── Tabla de líneas (producto, código, ubicación, recibido, etiquetas)
         self.tabla_odoo = QTableWidget(0, 6)
         self.tabla_odoo.setHorizontalHeaderLabels(
             ["", "Producto", "Código", "Ubicación", "Recibido", "Etiquetas"]
         )
-        self.tabla_odoo.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
+        self.tabla_odoo.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tabla_odoo.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -444,9 +466,8 @@ class MainWindow(QMainWindow):
         cabecera.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         cabecera.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.tabla_odoo.itemChanged.connect(self._on_item_odoo_cambiado)
-        vl.addWidget(self.tabla_odoo, 1)
+        vl_ordenes.addWidget(self.tabla_odoo, 1)
 
-        # ── Botones de selección masiva + resumen ─────────────────────────────
         hl_btn = QHBoxLayout()
         btn_todo = QPushButton("Marcar todas")
         btn_todo.setObjectName("secondary")
@@ -462,7 +483,98 @@ class MainWindow(QMainWindow):
         hl_btn.addWidget(btn_nada)
         hl_btn.addStretch()
         hl_btn.addWidget(self.lbl_odoo_resumen)
-        vl.addLayout(hl_btn)
+        vl_ordenes.addLayout(hl_btn)
+
+        vl.addWidget(self.panel_odoo_ordenes, 1)
+
+        # ── Panel Productos ─────────────────────────────────────────────────────
+        self.panel_odoo_productos = QWidget()
+        vl_productos = QVBoxLayout(self.panel_odoo_productos)
+        vl_productos.setContentsMargins(0, 0, 0, 0)
+
+        hl_busqueda_prod = QHBoxLayout()
+        self.ed_odoo_busqueda_producto = QLineEdit()
+        self.ed_odoo_busqueda_producto.setClearButtonEnabled(True)
+        self.ed_odoo_busqueda_producto.setPlaceholderText(
+            "Buscar producto por nombre, código interno o código de barras"
+        )
+        self.ed_odoo_busqueda_producto.returnPressed.connect(self._cargar_productos_odoo)
+
+        self.btn_odoo_buscar_producto = QPushButton("🔎  Buscar")
+        self.btn_odoo_buscar_producto.setObjectName("secondary")
+        self.btn_odoo_buscar_producto.clicked.connect(self._cargar_productos_odoo)
+
+        hl_busqueda_prod.addWidget(self.ed_odoo_busqueda_producto, 1)
+        hl_busqueda_prod.addWidget(self.btn_odoo_buscar_producto)
+        vl_productos.addLayout(hl_busqueda_prod)
+
+        # ── Atributos a imprimir (solo Productos) ───────────────────────────────
+        self.panel_odoo_attrs = QWidget()
+        hl_attrs = QHBoxLayout(self.panel_odoo_attrs)
+        hl_attrs.setContentsMargins(0, 0, 0, 0)
+        hl_attrs.addWidget(QLabel("Imprimir en etiqueta:"))
+        self.chk_odoo_desc = QCheckBox("Producto")
+        self.chk_odoo_cod = QCheckBox("C?digo")
+        self.chk_odoo_ubic = QCheckBox("Ubicaci?n")
+        self.chk_odoo_precio = QCheckBox("Precio")
+        # Por defecto: Producto y C?digo marcados; Ubicaci?n/Precio desmarcados pero habilitables
+        self.chk_odoo_desc.setChecked(True)
+        self.chk_odoo_cod.setChecked(True)
+        self.chk_odoo_ubic.setChecked(False)
+        self.chk_odoo_precio.setChecked(False)
+        self.chk_odoo_desc.setEnabled(True)
+        self.chk_odoo_cod.setEnabled(True)
+        self.chk_odoo_ubic.setEnabled(True)
+        self.chk_odoo_precio.setEnabled(True)
+        self._odoo_attr_checks = [
+            (self.chk_odoo_desc, "desc"),
+            (self.chk_odoo_cod, "cod"),
+            (self.chk_odoo_ubic, "ubicacion"),
+            (self.chk_odoo_precio, "precio"),
+        ]
+        for cb, _key in self._odoo_attr_checks:
+            cb.stateChanged.connect(self._on_odoo_attr_changed)
+            hl_attrs.addWidget(cb)
+        hl_attrs.addStretch()
+        vl_productos.addWidget(self.panel_odoo_attrs)
+
+        self.tabla_odoo_productos = QTableWidget(0, 4)
+        self.tabla_odoo_productos.setHorizontalHeaderLabels(
+            ["Producto", "Código", "Ubicación", "Etiquetas"]
+        )
+        self.tabla_odoo_productos.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.tabla_odoo_productos.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        cab_prod = self.tabla_odoo_productos.horizontalHeader()
+        cab_prod.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        cab_prod.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        cab_prod.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        cab_prod.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tabla_odoo_productos.itemChanged.connect(self._on_item_producto_odoo_cambiado)
+        vl_productos.addWidget(self.tabla_odoo_productos, 1)
+
+        hl_btn_prod = QHBoxLayout()
+        btn_todo_prod = QPushButton("Marcar todas")
+        btn_todo_prod.setObjectName("secondary")
+        btn_todo_prod.clicked.connect(lambda: self._marcar_todo_productos_odoo(True))
+        btn_nada_prod = QPushButton("Desmarcar todas")
+        btn_nada_prod.setObjectName("secondary")
+        btn_nada_prod.clicked.connect(lambda: self._marcar_todo_productos_odoo(False))
+
+        self.lbl_odoo_productos_resumen = QLabel("")
+        self.lbl_odoo_productos_resumen.setStyleSheet("color:#888; font-size:11px;")
+
+        hl_btn_prod.addWidget(btn_todo_prod)
+        hl_btn_prod.addWidget(btn_nada_prod)
+        hl_btn_prod.addStretch()
+        hl_btn_prod.addWidget(self.lbl_odoo_productos_resumen)
+        vl_productos.addLayout(hl_btn_prod)
+
+        self.panel_odoo_productos.hide()
+        vl.addWidget(self.panel_odoo_productos, 1)
 
         grp.hide()
         return grp
@@ -683,7 +795,38 @@ class MainWindow(QMainWindow):
 
         self._actualizar_preview()
 
+    def _sync_odoo_attr_checks(self):
+        """Asegura el estado por defecto de atributos para Odoo > Productos.
+
+        Solo Producto y Código inician marcados; Ubicación y Precio inician
+        desmarcados (pero el usuario puede habilitarlos).
+        """
+        defaults = {"desc": True, "cod": True, "ubicacion": False, "precio": False}
+        for cb, key in getattr(self, "_odoo_attr_checks", []):
+            if cb is None:
+                continue
+            cb.blockSignals(True)
+            cb.setChecked(bool(defaults.get(key, False)))
+            cb.blockSignals(False)
+
+    def _on_odoo_attr_changed(self, _state=None):
+        """Actualiza la vista previa cuando cambian atributos de Odoo > Productos."""
+        self._actualizar_preview()
+
     def _get_flags(self) -> dict[str, bool]:
+        # En Odoo > Productos los atributos se controlan con sus propios checkboxes.
+        if (
+            hasattr(self, "rb_odoo")
+            and self.rb_odoo.isChecked()
+            and getattr(self, "_odoo_modo", "ordenes") == "productos"
+            and hasattr(self, "chk_odoo_desc")
+        ):
+            return {
+                "desc": self.chk_odoo_desc.isChecked(),
+                "cod": self.chk_odoo_cod.isChecked(),
+                "precio": self.chk_odoo_precio.isChecked(),
+                "ubicacion": self.chk_odoo_ubic.isChecked(),
+            }
         return {
             "desc": self.chk_desc.isChecked(),
             "cod": self.chk_cod.isChecked(),
@@ -834,6 +977,17 @@ class MainWindow(QMainWindow):
             f"{usuario or 'sin usuario'} · {db or 'sin BD'} · {url}  ({estado_pwd})"
         )
 
+    def _on_odoo_modo(self):
+        self._odoo_modo = "productos" if getattr(self, "rb_odoo_productos", None) and self.rb_odoo_productos.isChecked() else "ordenes"
+        if hasattr(self, "panel_odoo_ordenes"):
+            self.panel_odoo_ordenes.setVisible(self._odoo_modo == "ordenes")
+        if hasattr(self, "panel_odoo_productos"):
+            self.panel_odoo_productos.setVisible(self._odoo_modo == "productos")
+        if hasattr(self, "panel_odoo_attrs"):
+            self.panel_odoo_attrs.setVisible(self._odoo_modo == "productos")
+        self._actualizar_preview()
+
+
     def _configurar_odoo(self):
         dialogo = OdooConfigDialog(
             self.odoo_cfg, password=self._odoo_password(), parent=self
@@ -879,11 +1033,11 @@ class MainWindow(QMainWindow):
         self._actualizar_botones_odoo()
 
     def _actualizar_botones_odoo(self):
-        for nombre in ("btn_odoo_buscar",):
+        for nombre in ("btn_odoo_buscar", "btn_odoo_buscar_producto"):
             boton = getattr(self, nombre, None)
             if boton is not None:
                 boton.setEnabled(not self._odoo_loading)
-        for nombre in ("ed_odoo_busqueda",):
+        for nombre in ("ed_odoo_busqueda", "ed_odoo_busqueda_producto"):
             widget = getattr(self, nombre, None)
             if widget is not None:
                 widget.setEnabled(not self._odoo_loading)
@@ -1127,12 +1281,168 @@ class MainWindow(QMainWindow):
             f"{lineas} línea{'s' if lineas != 1 else ''} · {total} etiqueta{'s' if total != 1 else ''}"
         )
 
+    # ── Odoo: productos ────────────────────────────────────────────────────────
+    def _cargar_productos_odoo(self):
+        if self._odoo_loading:
+            return
+        busqueda = (
+            self.ed_odoo_busqueda_producto.text().strip()
+            if hasattr(self, "ed_odoo_busqueda_producto")
+            else ""
+        )
+        if not busqueda:
+            self._odoo_productos = []
+            self._poblar_tabla_productos_odoo()
+            self.status_bar.showMessage("Escribe el nombre o código del producto y pulsa Buscar.")
+            return
+        config = self._odoo_config_para_conectar()
+        if config is None:
+            QMessageBox.information(
+                self,
+                "Odoo",
+                "Configura primero la URL, la base de datos, el usuario y la contraseña.",
+            )
+            self._configurar_odoo()
+            return
+        self.status_bar.showMessage(f"Buscando productos con «{busqueda}» en Odoo…")
+        self._mostrar_carga("Buscando productos…", f"Consultando «{busqueda}» en Odoo…")
+        self._odoo_loading = True
+        self._actualizar_botones_odoo()
+        worker = OdooProductosWorker(config, busqueda)
+        self._iniciar_worker_odoo(worker, self._on_productos_ok, self._on_odoo_error)
+
+    def _on_productos_ok(self, productos):
+        self._finalizar_odoo()
+        self._ocultar_carga()
+        self._odoo_productos = list(productos)
+        self._poblar_tabla_productos_odoo()
+        busqueda = (
+            self.ed_odoo_busqueda_producto.text().strip()
+            if hasattr(self, "ed_odoo_busqueda_producto")
+            else ""
+        )
+        if not self._odoo_productos:
+            self.status_bar.showMessage(f"Odoo: sin productos para «{busqueda}».")
+        else:
+            n = len(self._odoo_productos)
+            suf = "s" if n != 1 else ""
+            self.status_bar.showMessage(f"Odoo: {n} producto{suf} para «{busqueda}».")
+
+    def _poblar_tabla_productos_odoo(self):
+        self._odoo_actualizando = True
+        try:
+            self.tabla_odoo_productos.setRowCount(0)
+            for fila, producto in enumerate(self._odoo_productos):
+                self.tabla_odoo_productos.insertRow(fila)
+
+                item_nombre = QTableWidgetItem(producto.nombre)
+                item_nombre.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item_nombre.setCheckState(
+                    Qt.CheckState.Checked if producto.seleccionado else Qt.CheckState.Unchecked
+                )
+                self.tabla_odoo_productos.setItem(fila, 0, item_nombre)
+
+                self.tabla_odoo_productos.setItem(fila, 1, QTableWidgetItem(producto.codigo))
+                self.tabla_odoo_productos.setItem(fila, 2, QTableWidgetItem(producto.ubicacion))
+
+                spin = QSpinBox()
+                spin.setRange(0, 9999)
+                spin.setValue(max(0, int(producto.etiquetas)))
+                spin.valueChanged.connect(
+                    lambda valor, i=fila: self._on_etiquetas_producto_odoo(i, valor)
+                )
+                self.tabla_odoo_productos.setCellWidget(fila, 3, spin)
+        finally:
+            self._odoo_actualizando = False
+        self._actualizar_resumen_productos_odoo()
+        self._actualizar_preview()
+
+    def _on_etiquetas_producto_odoo(self, fila, valor):
+        if not (0 <= fila < len(self._odoo_productos)):
+            return
+        self._odoo_productos[fila].etiquetas = int(valor)
+        if int(valor) > 0:
+            self._odoo_productos[fila].seleccionado = True
+        item = self.tabla_odoo_productos.item(fila, 0)
+        if item is not None:
+            self._odoo_actualizando = True
+            try:
+                item.setCheckState(
+                    Qt.CheckState.Checked if self._odoo_productos[fila].seleccionado else Qt.CheckState.Unchecked
+                )
+            finally:
+                self._odoo_actualizando = False
+        self._actualizar_resumen_productos_odoo()
+        self._actualizar_preview()
+
+    def _on_item_producto_odoo_cambiado(self, item):
+        if self._odoo_actualizando or item.column() != 0:
+            return
+        fila = item.row()
+        if not (0 <= fila < len(self._odoo_productos)):
+            return
+        marcar = item.checkState() == Qt.CheckState.Checked
+        self._odoo_productos[fila].seleccionado = marcar
+        spin = self.tabla_odoo_productos.cellWidget(fila, 3)
+        if isinstance(spin, QSpinBox):
+            self._odoo_actualizando = True
+            try:
+                if marcar and spin.value() <= 0:
+                    spin.setValue(1)
+                    self._odoo_productos[fila].etiquetas = 1
+            finally:
+                self._odoo_actualizando = False
+        self._actualizar_resumen_productos_odoo()
+        self._actualizar_preview()
+
+    def _marcar_todo_productos_odoo(self, marcar: bool):
+        self._odoo_actualizando = True
+        try:
+            for fila, producto in enumerate(self._odoo_productos):
+                producto.seleccionado = marcar
+                if marcar and producto.etiquetas <= 0:
+                    producto.etiquetas = 1
+                spin = self.tabla_odoo_productos.cellWidget(fila, 3)
+                if isinstance(spin, QSpinBox):
+                    spin.blockSignals(True)
+                    spin.setValue(max(0, int(producto.etiquetas)))
+                    spin.blockSignals(False)
+                item = self.tabla_odoo_productos.item(fila, 0)
+                if item is not None:
+                    item.setCheckState(
+                        Qt.CheckState.Checked if marcar else Qt.CheckState.Unchecked
+                    )
+        finally:
+            self._odoo_actualizando = False
+        self._actualizar_resumen_productos_odoo()
+        self._actualizar_preview()
+
+    def _actualizar_resumen_productos_odoo(self):
+        if not hasattr(self, "lbl_odoo_productos_resumen"):
+            return
+        seleccionados = [p for p in self._odoo_productos if p.seleccionado and p.etiquetas > 0]
+        total = sum(max(0, int(p.etiquetas)) for p in seleccionados)
+        lineas = len(seleccionados)
+        self.lbl_odoo_productos_resumen.setText(
+            f"{lineas} producto{'s' if lineas != 1 else ''} · {total} etiqueta{'s' if total != 1 else ''}"
+        )
+
     def _etiquetas_odoo(self) -> list[Etiqueta]:
+        if self._odoo_modo == "productos":
+            return self._etiquetas_productos_odoo()
         resultado: list[Etiqueta] = []
         for linea in self._odoo_lineas:
             if linea.etiquetas <= 0:
                 continue
             resultado.extend(linea.a_etiqueta().expandir())
+        return resultado
+
+    def _etiquetas_productos_odoo(self) -> list[Etiqueta]:
+        resultado: list[Etiqueta] = []
+        for producto in self._odoo_productos:
+            if not producto.seleccionado or producto.etiquetas <= 0:
+                continue
+            resultado.extend(producto.a_etiqueta().expandir())
         return resultado
 
     def _actualizar_preview(self):
@@ -1174,11 +1484,12 @@ class MainWindow(QMainWindow):
         )
 
     def _actualizar_etiqueta_recepcion(self):
-        """Muestra el número de recepción bajo la vista previa (solo Odoo)."""
+        """Muestra el número de recepción bajo la vista previa (solo Odoo/órdenes)."""
         if not hasattr(self, "lbl_recepcion_preview"):
             return
         recepcion = self._recepcion_actual
-        if self.rb_odoo.isChecked() and recepcion is not None:
+        en_ordenes = getattr(self, "_odoo_modo", "ordenes") == "ordenes"
+        if self.rb_odoo.isChecked() and en_ordenes and recepcion is not None:
             self.lbl_recepcion_preview.setText(recepcion.nombre)
             self.lbl_recepcion_preview.show()
         else:
@@ -1198,8 +1509,12 @@ class MainWindow(QMainWindow):
             self._odoo_recepciones = []
             self._recepcion_actual = None
             self._odoo_lineas = []
+            self._odoo_productos = []
             self.tabla_odoo.setRowCount(0)
+            if hasattr(self, "tabla_odoo_productos"):
+                self.tabla_odoo_productos.setRowCount(0)
             self._actualizar_resumen_odoo()
+            self._actualizar_resumen_productos_odoo()
         self._actualizar_preview()
 
     def _datos_validos(self) -> list[Etiqueta] | None:
@@ -1333,6 +1648,7 @@ class MainWindow(QMainWindow):
         self.chk_cod.setChecked(cfg.get("mostrar_cod", True))
         self.chk_precio.setChecked(cfg.get("mostrar_precio", True))
         self.chk_ubicacion.setChecked(cfg.get("mostrar_ubicacion", True))
+        self._sync_odoo_attr_checks()
 
         self.odoo_cfg = dict(cfg.get("odoo", {}))
         self._actualizar_estado_odoo()

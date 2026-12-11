@@ -118,6 +118,61 @@ class LineaRecepcion:
         )
 
 
+def _formatear_precio(valor: Any) -> str:
+    numero = _numero(valor)
+    if numero <= 0:
+        return ""
+    if float(numero).is_integer():
+        return f"{int(numero)}"
+    return f"{numero:.2f}".rstrip("0").rstrip(".")
+
+
+def _precio_con_impuestos(precio: float, impuestos: list[dict] | None) -> float:
+    """Calcula precio con impuestos (soporta impuestos porcentuales comunes)."""
+    base = _numero(precio)
+    if base <= 0:
+        return 0.0
+    total = base
+    porcentajes = 0.0
+    for impuesto in impuestos or []:
+        if not isinstance(impuesto, dict):
+            continue
+        tipo = str(impuesto.get("amount_type") or "").lower()
+        monto = _numero(impuesto.get("amount"))
+        # En Odoo el caso com?n es amount_type='percent' (IVA).
+        if tipo == "percent" or (not tipo and "amount" in impuesto):
+            porcentajes += monto
+        elif tipo in ("division", "fixed"):
+            # Casos no porcentuales: no se aplican como % sobre base.
+            # fixed se ignora aqu? para evitar inflar por unidad sin contexto.
+            continue
+    if porcentajes:
+        total = base * (1 + (porcentajes / 100.0))
+    return total
+
+
+@dataclass(slots=True)
+class ProductoOdoo:
+    """Producto consultado directamente desde Odoo."""
+
+    id: int
+    nombre: str
+    codigo: str
+    ubicacion: str = ""
+    precio: str = ""
+    etiquetas: int = 1
+    seleccionado: bool = False
+
+    def a_etiqueta(self) -> Etiqueta:
+        return Etiqueta(
+            descripcion=self.nombre,
+            codigo=self.codigo,
+            precio=self.precio,
+            cantidad=max(1, self.etiquetas),
+            ubicacion=self.ubicacion,
+        )
+
+
 def _many2one(valor: Any) -> str:
     if isinstance(valor, (list, tuple)) and len(valor) > 1:
         return str(valor[1] or "")
@@ -905,6 +960,222 @@ class OdooClient:
             productos = {int(p["id"]): p for p in datos or [] if "id" in p}
 
         return _agrupar_lineas(lineas, productos, campo_cantidad, campo_demanda)
+
+    def buscar_productos(self, busqueda: str, limite: int = 80) -> list[ProductoOdoo]:
+        """Busca productos por nombre, código interno o código de barras."""
+        termino = str(busqueda or "").strip()
+        if not termino:
+            return []
+
+        campos = self._campos_modelo("product.product")
+        campos_lectura = [
+            campo
+            for campo in ("display_name", "name", "barcode", "default_code", "list_price", "lst_price", "taxes_id")
+            if campo in campos
+        ]
+        if "display_name" not in campos_lectura and "name" in campos_lectura:
+            pass
+        if not campos_lectura:
+            campos_lectura = ["id"]
+
+        # Evitar campos computados/no almacenados en dominios (display_name suele no ser
+        # "store=True" en product.product y Odoo lanza error al convertirlo a SQL).
+        condiciones: list[tuple[str, str, Any]] = []
+        for campo in ("default_code", "barcode", "name"):
+            if campo in campos:
+                condiciones.append((campo, "ilike", termino))
+        if not condiciones:
+            # Último recurso: intentar por display_name solo si no hay alternativas.
+            if "display_name" in campos:
+                condiciones.append(("display_name", "ilike", termino))
+            else:
+                condiciones = [("id", ">", 0)]
+
+        dominio: list[Any] = [("active", "=", True)] if "active" in campos else []
+        dominio += _dominio_or(condiciones)
+
+        kwargs: dict[str, Any] = {"fields": campos_lectura, "limit": limite}
+        # Evitar ORDER BY sobre campos computados/no almacenados.
+        if "default_code" in campos:
+            kwargs["order"] = "default_code asc, id desc"
+        elif "id" in campos or True:
+            kwargs["order"] = "id desc"
+        try:
+            datos = self._ejecutar(
+                "product.product",
+                "search_read",
+                [dominio],
+                kwargs,
+            )
+        except OdooError:
+            # Respaldo: algunos servidores personalizan campos no buscables/ordenables.
+            kwargs.pop("order", None)
+            try:
+                datos = self._ejecutar(
+                    "product.product",
+                    "search_read",
+                    [dominio],
+                    kwargs,
+                )
+            except OdooError:
+                # Reintento mínimo: solo por default_code/barcode/name según exista.
+                condiciones_min: list[tuple[str, str, Any]] = []
+                for campo in ("default_code", "barcode", "name"):
+                    if campo in campos:
+                        condiciones_min.append((campo, "ilike", termino))
+                dominio_min: list[Any] = [("active", "=", True)] if "active" in campos else []
+                dominio_min += _dominio_or(condiciones_min) if condiciones_min else [("id", ">", 0)]
+                datos = self._ejecutar(
+                    "product.product",
+                    "search_read",
+                    [dominio_min],
+                    kwargs,
+                )
+
+        productos: list[ProductoOdoo] = []
+        ids: list[int] = []
+        filas = list(datos or [])
+        precios = self._precios_venta_con_impuesto(filas, campos)
+        for fila in filas:
+            try:
+                producto_id = int(fila.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if producto_id <= 0:
+                continue
+            ids.append(producto_id)
+            nombre = str(fila.get("display_name") or fila.get("name") or "Producto")
+            codigo = str(fila.get("barcode") or fila.get("default_code") or producto_id)
+            productos.append(
+                ProductoOdoo(
+                    id=producto_id,
+                    nombre=nombre,
+                    codigo=codigo,
+                    ubicacion="",
+                    precio=precios.get(producto_id, ""),
+                    etiquetas=1,
+                    seleccionado=False,
+                )
+            )
+
+        ubicaciones = self._ubicaciones_para_productos(ids)
+        for producto in productos:
+            producto.ubicacion = ubicaciones.get(producto.id, "")
+
+        return productos
+
+    def _precios_venta_con_impuesto(self, filas: list[dict], campos_producto: dict) -> dict[int, str]:
+        """Calcula precio de venta + impuesto por producto (cuando hay datos)."""
+        if not filas:
+            return {}
+
+        # Recolectar IDs de impuestos para leer porcentajes en lote.
+        ids_impuestos: list[int] = []
+        for fila in filas:
+            for tax_id in _ids(fila.get("taxes_id")):
+                if tax_id not in ids_impuestos:
+                    ids_impuestos.append(tax_id)
+
+        impuestos_por_id: dict[int, dict] = {}
+        if ids_impuestos:
+            campos_tax = self._campos_modelo_opcional("account.tax")
+            campos_lectura = [c for c in ("amount", "amount_type", "price_include", "active") if c in campos_tax] or ["id"]
+            if "id" not in campos_lectura:
+                campos_lectura.insert(0, "id")
+            try:
+                impuestos = self._ejecutar(
+                    "account.tax",
+                    "read",
+                    [ids_impuestos, campos_lectura],
+                )
+            except OdooError:
+                impuestos = []
+            for imp in impuestos or []:
+                if isinstance(imp, dict) and imp.get("id"):
+                    try:
+                        impuestos_por_id[int(imp["id"])] = imp
+                    except (TypeError, ValueError):
+                        continue
+
+        precios: dict[int, str] = {}
+        for fila in filas:
+            try:
+                producto_id = int(fila.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if producto_id <= 0:
+                continue
+
+            base = None
+            for campo_precio in ("list_price", "lst_price"):
+                if campo_precio in campos_producto and fila.get(campo_precio) not in (None, False, ""):
+                    base = _numero(fila.get(campo_precio))
+                    break
+            if base is None:
+                # Si no vino en la lectura, no forzamos otra consulta por producto.
+                continue
+
+            impuestos = [impuestos_por_id[i] for i in _ids(fila.get("taxes_id")) if i in impuestos_por_id]
+            # Si el impuesto ya est? incluido en precio, no lo sumamos otra vez.
+            if any(bool(imp.get("price_include")) for imp in impuestos):
+                total = base
+            else:
+                total = _precio_con_impuestos(base, impuestos)
+            precios[producto_id] = _formatear_precio(total)
+
+        return precios
+
+    def _ubicaciones_para_productos(self, ids_productos: list[int]) -> dict[int, str]:
+        """Obtiene una ubicación sugerida por producto desde stock.quant."""
+        if not ids_productos:
+            return {}
+
+        campos_quant = self._campos_modelo_opcional("stock.quant")
+        if not campos_quant or "product_id" not in campos_quant or "location_id" not in campos_quant:
+            return {}
+
+        dominio: list[Any] = [("product_id", "in", ids_productos)]
+        if "location_id.usage" in campos_quant or True:
+            # Uso interno; si el servidor no acepta dotted domain, se filtra después.
+            pass
+        campos_lectura = ["product_id", "location_id"]
+        if "quantity" in campos_quant:
+            campos_lectura.append("quantity")
+        elif "qty" in campos_quant:
+            campos_lectura.append("qty")
+        if "available_quantity" in campos_quant:
+            campos_lectura.append("available_quantity")
+
+        kwargs: dict[str, Any] = {"fields": campos_lectura, "limit": max(200, len(ids_productos) * 5)}
+        if "quantity" in campos_quant:
+            kwargs["order"] = "quantity desc"
+
+        try:
+            quants = self._ejecutar("stock.quant", "search_read", [dominio], kwargs)
+        except OdooError:
+            return {}
+
+        resultado: dict[int, str] = {}
+        for quant in quants or []:
+            ref_producto = quant.get("product_id")
+            if not (isinstance(ref_producto, (list, tuple)) and ref_producto):
+                continue
+            try:
+                producto_id = int(ref_producto[0])
+            except (TypeError, ValueError):
+                continue
+            if producto_id in resultado:
+                continue
+            ref_ubicacion = quant.get("location_id")
+            ubicacion = _many2one(ref_ubicacion)
+            if not ubicacion:
+                continue
+            # Evitar ubicaciones virtuales obvias cuando venga el nombre completo.
+            nombre_bajo = ubicacion.casefold()
+            if "inventory adjustment" in nombre_bajo:
+                continue
+            resultado[producto_id] = ubicacion
+        return resultado
 
 
 def _mensaje_fault(fault: xmlrpc.client.Fault) -> str:
