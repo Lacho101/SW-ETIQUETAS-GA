@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 
 from reportlab.graphics.barcode import code128
+from reportlab.lib import colors
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as rl_canvas
 
@@ -55,34 +56,30 @@ def _dibujar(
     has_precio = flags.get("precio", True) and bool(precio)
     has_ubicacion = flags.get("ubicacion", True) and bool(ubicacion)
 
-    if not (has_desc or has_cod or has_precio or has_ubicacion):
-        return
-
     cx = LABEL_W / 2
-    GAP = 1.2 * mm  # espacio entre bloques
+    GAP = 1.2 * mm
 
-    # ── Alturas de cada bloque ────────────────────────────────────────────────
-    h_desc = (tam1 / 72 * 25.4 * mm) if has_desc else 0  # puntos → mm → pts
-    h_bc = 7.5 * mm if has_cod else 0  # altura barra
-    h_cod_txt = (tam1 / 72 * 25.4 * mm) if has_cod else 0  # texto bajo barra
-    h_ubicacion = (tam1 / 72 * 25.4 * mm) if has_ubicacion else 0
-    h_precio = (tam2 / 72 * 25.4 * mm) if has_precio else 0
+    # -- Alturas de cada bloque ------------------------------------------------
+    # drawCentredString usa baseline; necesitamos espacio real = fuente * 1.2
+    h_desc = (tam1 * mm * 0.5) if has_desc else 0
+    h_bc = 5.5 * mm if has_cod else 0  # alto de las barras
+    h_cod_txt = (tam1 * mm * 0.45) if has_cod else 0  # texto bajo las barras
+    h_ubicacion = (tam1 * mm * 0.5) if has_ubicacion else 0
 
-    # Altura total del bloque de contenido
+    # El precio se dibuja fijo en la esquina inferior derecha (mismo tamano),
+    # fuera del flujo centrado para no encimar/expandir el contenido.
     bloques = []
     if has_desc:
         bloques.append(h_desc)
     if has_cod:
-        bloques.append(h_bc + GAP * 0.5 + h_cod_txt)
+        bloques.append(h_bc + h_cod_txt)
     if has_ubicacion:
         bloques.append(h_ubicacion)
-    if has_precio:
-        bloques.append(h_precio)
 
-    total_h = sum(bloques) + GAP * (len(bloques) - 1)
+    total_h = sum(bloques) + GAP * (len(bloques) - 1) if bloques else 0
 
-    # ── Posición de inicio (top del bloque, centrado) ────────────────────────
-    y_top = LABEL_H / 2 + total_h / 2  # ReportLab: y crece hacia arriba
+    # -- Posicion de inicio (top del bloque, centrado) ------------------------
+    y_top = (LABEL_H / 2 + total_h / 2) if bloques else (LABEL_H / 2)  # ReportLab: y crece hacia arriba
     cursor = y_top
 
     if has_desc:
@@ -127,4 +124,7 @@ def _dibujar(
     if has_precio:
         ptxt = f"${precio}" if not precio.startswith("$") else precio
         canvas.setFont(bold, tam2)
-        canvas.drawCentredString(cx, cursor - h_precio * 0.8, ptxt)
+        canvas.setFillColor(colors.black)
+        # Precio en la parte inferior derecha, mismo tamano.
+        margen = 1.5 * mm
+        canvas.drawRightString(LABEL_W - margen, 1.2 * mm, ptxt)
