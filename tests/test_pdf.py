@@ -1,5 +1,13 @@
+from reportlab.lib.units import mm
+
+from etiquetas_ga.constants import LABEL_W
 from etiquetas_ga.core.models import Etiqueta
-from etiquetas_ga.services.pdf import generar_pdf
+from etiquetas_ga.services.pdf import calcular_x_precio, generar_pdf
+
+
+class CanvasFalso:
+    def stringWidth(self, texto, fuente, tam):
+        return len(texto) * tam * 0.5
 
 
 def test_genera_un_pdf_valido(tmp_path):
@@ -65,3 +73,32 @@ def test_genera_pdf_con_ubicacion(tmp_path):
     )
 
     assert ruta.read_bytes().startswith(b"%PDF")
+
+
+def test_precio_se_mueve_al_centro_y_respeta_margen():
+    canvas = CanvasFalso()
+    texto = "$100"
+    tam = 16
+    ancho = canvas.stringWidth(texto, "Helvetica-Bold", tam)
+    zona_ini = LABEL_W * 0.58 + 0.5 * mm
+
+    x = calcular_x_precio(canvas, texto, "Helvetica-Bold", tam, zona_ini)
+
+    # Antes se alineaba a LABEL_W - 0.4 mm: ahora queda más a la izquierda.
+    assert x < LABEL_W - 0.4 * mm - ancho / 2
+    assert x + ancho / 2 <= LABEL_W - 2.5 * mm + 1e-6
+    assert x - ancho / 2 >= 2.5 * mm - 1e-6
+
+
+def test_precio_largo_no_se_sale_del_margen_de_impresion():
+    canvas = CanvasFalso()
+    texto = "$1,234,567.89"
+    tam = 16
+    ancho = canvas.stringWidth(texto, "Helvetica-Bold", tam)
+
+    x = calcular_x_precio(
+        canvas, texto, "Helvetica-Bold", tam, LABEL_W * 0.58 + 0.5 * mm
+    )
+
+    assert x + ancho / 2 <= LABEL_W - 2.5 * mm + 1e-6
+    assert x - ancho / 2 >= 2.5 * mm - 1e-6

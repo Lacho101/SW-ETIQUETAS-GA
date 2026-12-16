@@ -9,6 +9,10 @@ from PyQt6.QtWidgets import QWidget
 from ..constants import LABEL_H_MM, LABEL_W_MM
 from ..core.models import Etiqueta
 
+# Equivale a 2.5 mm en una etiqueta de 51.2 mm: el mismo margen extra que usa
+# el PDF para que el precio no caiga en el área no imprimible.
+FRACCION_MARGEN_PRECIO = 2.5 / LABEL_W_MM
+
 
 class EtiquetaPreview(QWidget):
     """Dibuja una aproximación de la etiqueta que se generará en el PDF."""
@@ -265,7 +269,17 @@ class EtiquetaPreview(QWidget):
             ptxt = f"${precio}" if not precio.startswith("$") else precio
             painter.setFont(f_price)
             painter.setPen(QColor("#111"))
-            tx = int(ox + pw - margen - fm_price.horizontalAdvance(ptxt))
-            painter.drawText(tx, base_y, ptxt)
+            ancho_precio = fm_price.horizontalAdvance(ptxt)
+            margen_precio = max(margen, int(pw * FRACCION_MARGEN_PRECIO))
+            zona_ini = int(ox + pw * (0.58 if has_ubicacion else 0.45)) + max(
+                1, int(pw * 0.01)
+            )
+            limite_der = ox + pw - margen_precio
+            x_centro = min(
+                (zona_ini + limite_der) / 2,
+                limite_der - ancho_precio / 2,
+            )
+            x_centro = max(x_centro, ox + margen_precio + ancho_precio / 2)
+            painter.drawText(int(x_centro - ancho_precio / 2), base_y, ptxt)
 
         painter.end()

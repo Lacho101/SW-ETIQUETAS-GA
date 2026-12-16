@@ -95,6 +95,26 @@ def _partir_lineas(canvas, texto: str, fuente: str, tam: int, max_w: float, max_
                 ultimo = ultimo[:-1].rstrip()
             lineas[-1] = (ultimo + "..") if ultimo else ".."
     return lineas[:max_lineas]
+# Margen extra para el precio: el borde derecho de la etiqueta suele caer en el
+# área no imprimible. Solo afecta a la posición horizontal del precio.
+MARGEN_IMPRESION_PRECIO = 2.5 * mm
+
+
+def calcular_x_precio(
+    canvas,
+    texto: str,
+    fuente: str,
+    tam: int,
+    zona_ini: float,
+) -> float:
+    """Centra el precio en la zona derecha sin invadir el margen de impresión."""
+    ancho_texto = canvas.stringWidth(texto, fuente, tam)
+    limite_der = LABEL_W - MARGEN_IMPRESION_PRECIO
+    centro_zona = (zona_ini + limite_der) / 2
+    x = min(centro_zona, limite_der - ancho_texto / 2)
+    return max(x, MARGEN_IMPRESION_PRECIO + ancho_texto / 2)
+
+
 def _dibujar(
     canvas,
     etiqueta: Etiqueta,
@@ -231,4 +251,8 @@ def _dibujar(
         ptxt = f"${precio}" if not precio.startswith("$") else precio
         canvas.setFont(bold, tam_precio)
         canvas.setFillColor(colors.black)
-        canvas.drawRightString(LABEL_W - margen_h, bottom_y, ptxt)
+        # La ubicación ocupa el 58% izquierdo; el precio se centra en el sector
+        # derecho con margen extra para no caer en el área no imprimible.
+        zona_ini = (LABEL_W * 0.58 + GAP) if has_ubicacion else (LABEL_W * 0.45)
+        x_precio = calcular_x_precio(canvas, ptxt, bold, tam_precio, zona_ini)
+        canvas.drawCentredString(x_precio, bottom_y, ptxt)
