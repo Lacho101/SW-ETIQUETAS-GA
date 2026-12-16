@@ -42,7 +42,7 @@ from ..config import cargar_cfg, es_frozen, guardar_cfg, resolver_ruta
 from ..constants import VERSION
 from ..core.models import Etiqueta
 from ..core.series import serie_desde_parametros
-from ..core.version import es_mas_nueva, normalizar_version
+from ..core.version import normalizar_version
 from ..services import excel as excel_service
 from ..services.odoo import LineaRecepcion, ProductoOdoo, Recepcion
 from ..services.pdf import generar_pdf
@@ -53,7 +53,16 @@ from ..services.printing import (
     imprimir_pdf_windows,
 )
 from ..services.secure_store import desproteger, proteger
-from ..services.updates import entorno_sin_pyinstaller, limpiar_notas
+from ..services.updates import (
+    confirmar_aplicacion,
+    debe_avisar,
+    descartar,
+    entorno_sin_pyinstaller,
+    limitar_reintentos,
+    limpiar_notas,
+    registrar_intento,
+    ruta_confirmacion,
+)
 from .odoo_dialog import OdooConfigDialog
 from .preview import EtiquetaPreview
 from .splash import SplashScreen
@@ -94,6 +103,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._cargar_cfg_ui()
         self._actualizar_preview()
+        confirmar_aplicacion()
+        limitar_reintentos()
         QTimer.singleShot(2500, self._comprobar_actualizacion)
 
     # ── Construcción de la interfaz ───────────────────────────────────────────
@@ -1723,6 +1734,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_update_checking", False):
             return
         self._update_checking = True
+        self._update_manual = bool(forzar)
         try:
             self.status_bar.showMessage("Comprobando actualizaciones…")
             self.thread_check = QThread(self)
@@ -1744,15 +1756,13 @@ class MainWindow(QMainWindow):
             pass
         nueva = normalizar_version(data.get("version", ""))
         actual = normalizar_version(VERSION)
-        if data.get("prerelease"):
-            if hasattr(self, "btn_update_hdr"):
-                self.btn_update_hdr.setVisible(False)
-            return
-        if not nueva or not es_mas_nueva(actual, nueva):
+        if not debe_avisar(
+            actual, data, manual=getattr(self, "_update_manual", False)
+        ):
             if hasattr(self, "btn_update_hdr"):
                 self.btn_update_hdr.setVisible(False)
             if self.status_bar:
-                self.status_bar.showMessage("Versión actualizada.")
+                self.status_bar.showMessage("Sin actualizaciones pendientes.")
             return
         self._update_info = data
         if hasattr(self, "btn_update_hdr"):
@@ -1771,22 +1781,37 @@ class MainWindow(QMainWindow):
             + (f"{notas}\n\n" if notas else "")
             + "¿Quieres descargarla e instalarla ahora?"
         )
-        if self._preguntar_actualizacion(mensaje):
+        respuesta = self._preguntar_actualizacion(mensaje)
+        if respuesta == "si":
             self._descargar_actualizacion(
-                url, data.get("asset_name") or "actualizacion.exe"
+                url,
+                data.get("asset_name") or "actualizacion.exe",
+                esperado=int(data.get("asset_size") or 0),
             )
+        elif respuesta == "omitir":
+            descartar(data)
+            if hasattr(self, "btn_update_hdr"):
+                self.btn_update_hdr.setVisible(False)
 
-    def _preguntar_actualizacion(self, mensaje: str) -> bool:
+    def _preguntar_actualizacion(self, mensaje: str) -> str:
         """Muestra el aviso con botones en español (sin depender de Qt)."""
         caja = QMessageBox(self)
         caja.setWindowTitle("Actualización disponible")
         caja.setIcon(QMessageBox.Icon.Question)
         caja.setText(mensaje)
         btn_si = caja.addButton("Sí", QMessageBox.ButtonRole.AcceptRole)
+        btn_omitir = caja.addButton(
+            "Omitir esta versión", QMessageBox.ButtonRole.DestructiveRole
+        )
         btn_no = caja.addButton("No", QMessageBox.ButtonRole.RejectRole)
         caja.setDefaultButton(btn_si)
         caja.exec()
-        return caja.clickedButton() is btn_si
+        elegido = caja.clickedButton()
+        if elegido is btn_si:
+            return "si"
+        if elegido is btn_omitir:
+            return "omitir"
+        return "no"
 
     def _actualizar_desde_header(self):
         data = getattr(self, "_update_info", None)
@@ -1796,7 +1821,9 @@ class MainWindow(QMainWindow):
         url = data.get("download_url")
         if url:
             self._descargar_actualizacion(
-                url, data.get("asset_name") or "actualizacion.exe"
+                url,
+                data.get("asset_name") or "actualizacion.exe",
+                esperado=int(data.get("asset_size") or 0),
             )
         else:
             self._comprobar_actualizacion(forzar=True)
@@ -1810,7 +1837,7 @@ class MainWindow(QMainWindow):
         if self.status_bar:
             self.status_bar.showMessage("No se pudo comprobar actualizaciones.")
 
-    def _descargar_actualizacion(self, url, nombre):
+    def _descargar_actualizacion(self, url, nombre, esperado=0):
         tmpdir = tempfile.mkdtemp(prefix="ga_update_")
         destino = os.path.join(tmpdir, nombre)
         self._dl_progress = QProgressDialog(
@@ -1823,7 +1850,7 @@ class MainWindow(QMainWindow):
         self._dl_progress.setAutoReset(False)
 
         self.thread_dl = QThread(self)
-        self.worker_dl = DescargaWorker(url, destino)
+        self.worker_dl = DescargaWorker(url, destino, esperado=esperado)
         self.worker_dl.moveToThread(self.thread_dl)
         self.thread_dl.started.connect(self.worker_dl.run)
         self.thread_dl.finished.connect(self.thread_dl.deleteLater)
@@ -1868,10 +1895,20 @@ class MainWindow(QMainWindow):
 
     def _aplicar_actualizacion(self, ruta):
         try:
+            # Se registra antes de tocar el ejecutable: si el reemplazo falla,
+            # el estado «pendiente» evita volver a preguntar en cada arranque.
+            registrar_intento(getattr(self, "_update_info", None) or {})
+            marcador = ruta_confirmacion()
+            try:
+                marcador.unlink(missing_ok=True)
+            except OSError:
+                pass
+
             exe = os.path.realpath(sys.executable)
             directorio = os.path.dirname(exe)
             nombre = os.path.basename(exe)
             nuevo = os.path.join(directorio, "_nueva_" + nombre)
+            respaldo = os.path.join(directorio, nombre + ".bak")
             shutil.move(ruta, nuevo)
 
             bat = os.path.join(directorio, "_actualizar.bat")
@@ -1887,16 +1924,24 @@ class MainWindow(QMainWindow):
                 "    timeout /t 1 /nobreak >nul\r\n"
                 "    goto espera\r\n"
                 ")\r\n"
+                f'if exist "{exe}" copy /y "{exe}" "{respaldo}" >nul 2>&1\r\n'
                 "set intentos=0\r\n"
                 ":mover\r\n"
                 f'move /y "{nuevo}" "{exe}" >nul 2>&1\r\n'
-                "if not errorlevel 1 goto lanzar\r\n"
+                "if not errorlevel 1 goto exito\r\n"
                 "set /a intentos+=1\r\n"
-                "if %intentos% geq 15 goto lanzar\r\n"
+                "if %intentos% geq 15 goto fallo\r\n"
                 "timeout /t 1 /nobreak >nul\r\n"
                 "goto mover\r\n"
+                ":exito\r\n"
+                f'echo aplicada> "{marcador}"\r\n'
+                "echo [%date% %time%] Reemplazo correcto >> %LOG%\r\n"
+                "goto lanzar\r\n"
+                ":fallo\r\n"
+                f'if exist "{respaldo}" move /y "{respaldo}" "{exe}" >nul 2>&1\r\n'
+                "echo [%date% %time%] No se pudo reemplazar >> %LOG%\r\n"
                 ":lanzar\r\n"
-                f'if exist "{nuevo}" echo [%date% %time%] No se pudo reemplazar >> %LOG%\r\n'
+                f'if exist "{nuevo}" del /q "{nuevo}" >nul 2>&1\r\n'
                 "echo [%date% %time%] Lanzando aplicacion >> %LOG%\r\n"
                 f'start "" "{exe}"\r\n'
                 'del "%~f0"\r\n'

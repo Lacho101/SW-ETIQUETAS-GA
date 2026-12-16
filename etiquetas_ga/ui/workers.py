@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import urllib.request
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -26,10 +27,11 @@ class DescargaWorker(QObject):
     listo = pyqtSignal(str)
     fallo = pyqtSignal(str)
 
-    def __init__(self, url: str, destino: str):
+    def __init__(self, url: str, destino: str, esperado: int = 0):
         super().__init__()
         self.url = url
         self.destino = destino
+        self.esperado = esperado
 
     def run(self) -> None:
         try:
@@ -37,6 +39,15 @@ class DescargaWorker(QObject):
                 self.progreso.emit(done * block, total)
 
             urllib.request.urlretrieve(self.url, self.destino, reporthook=hook)
+            if self.esperado and os.path.getsize(self.destino) != self.esperado:
+                raise RuntimeError(
+                    "La descarga quedó incompleta. Inténtalo de nuevo."
+                )
+            with open(self.destino, "rb") as archivo:
+                if archivo.read(2) != b"MZ":
+                    raise RuntimeError(
+                        "El archivo descargado no es un ejecutable válido."
+                    )
             self.listo.emit(self.destino)
         except Exception as ex:
             self.fallo.emit(str(ex))

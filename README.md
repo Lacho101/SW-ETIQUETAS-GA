@@ -226,12 +226,21 @@ códigos de barra de ReportLab, el icono y el logo de carga `carga.png`.
 
 ## Flujo de actualización
 
-1. Publicar un tag `vX.Y.Z` y adjuntar el `.exe` como asset de la release.
-2. Actualizar `VERSION` en `etiquetas_ga/constants.py`.
+1. Actualizar `VERSION` en `etiquetas_ga/constants.py` **en el mismo commit** del
+   tag. Si se publica el tag sin este cambio, el `.exe` se reconoce como la
+   versión anterior y el aviso aparece en bucle.
+2. Compilar con `pyinstaller "ETIQUETAS GA.spec"` y publicar el tag `vX.Y.Z`
+   adjuntando `dist/ETIQUETAS GA.exe` como asset de la release.
 3. La app compara versiones al iniciar (o desde “Buscar ahora”) y muestra el
    botón **Actualizar** cuando hay una versión superior.
-4. Al aceptar, descarga el `.exe`, prepara `_actualizar.bat`, cierra la app y
-   relanza la nueva versión.
+4. Al aceptar, descarga el `.exe`, verifica tamaño y cabecera `MZ`, prepara
+   `_actualizar.bat` (con respaldo `.bak`), cierra la app y relanza la nueva
+   versión.
+5. El estado de la última release se guarda en `_estado_actualizacion.json`
+   junto a `config.json`. Una release ya aplicada u omitida no vuelve a avisar;
+   el botón **Omitir esta versión** permite hacerlo explícitamente. Si se
+   reemplaza el asset de una release con el mismo tag, GitHub le da un id nuevo
+   y la app vuelve a avisar.
 
 ## Notas de diseño
 
