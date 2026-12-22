@@ -44,6 +44,12 @@ DEFAULT_CFG: dict[str, Any] = {
         "password_cifrada": "",
         "guardar_password": True,
     },
+    "red_impresion": {
+        "compartir": False,
+        "puerto": 8765,
+        "clave_cifrada": "",
+        "host_manual": "",
+    },
 }
 
 PACKAGE_DIR = Path(__file__).resolve().parent

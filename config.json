@@ -10,8 +10,8 @@
   "mostrar_cod": true,
   "mostrar_precio": true,
   "mostrar_ubicacion": true,
-  "mostrar_vista_previa": true,
-  "mostrar_opciones": false,
+  "mostrar_vista_previa": false,
+  "mostrar_opciones": true,
   "impresora": "",
   "serie": {
     "pref": "A",

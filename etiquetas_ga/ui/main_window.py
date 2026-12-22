@@ -52,6 +52,18 @@ from ..services.printing import (
     get_printers,
     imprimir_pdf_windows,
 )
+from ..services.network_printing import (
+    DEFAULT_PORT,
+    NetworkPrintError,
+    NetworkPrintManager,
+    decode_remote_printer,
+    discover_servers,
+    encode_remote_printer,
+    fetch_remote_printers,
+    format_remote_label,
+    is_remote_printer,
+    send_remote_print,
+)
 from ..services.secure_store import desproteger, proteger
 from ..services.updates import (
     confirmar_aplicacion,
@@ -99,6 +111,9 @@ class MainWindow(QMainWindow):
         self._odoo_thread: QThread | None = None
         self._odoo_worker = None
         self._carga: SplashScreen | None = None
+
+        self._net_manager = NetworkPrintManager()
+        self._net_remote_cache: list[dict[str, str | int]] = []
 
         self._build_ui()
         self._cargar_cfg_ui()
@@ -657,44 +672,77 @@ class MainWindow(QMainWindow):
         btn_upd.clicked.connect(lambda: self._comprobar_actualizacion(forzar=True))
         gl.addWidget(btn_upd, 3, 4)
 
-        # ── Selector de impresora ──────────────────────────────────────────────
+        # -- Selector de impresora ----------------------------------------
         line2 = QFrame()
         line2.setFrameShape(QFrame.Shape.HLine)
         line2.setStyleSheet("color:#eee")
         gl.addWidget(line2, 4, 0, 1, 6)
 
-        gl.addWidget(QLabel("🖨  Impresora:"), 5, 0)
+        gl.addWidget(QLabel("Impresora:"), 5, 0)
         self.cb_impresora = QComboBox()
         self.cb_impresora.setMinimumWidth(260)
         self.cb_impresora.setToolTip(
-            "Selecciona la impresora a usar. '(Predeterminada del sistema)' usa la impresora por defecto de Windows."
+            "Selecciona una impresora local o una compartida en la red."
         )
         self._recargar_impresoras()
-        gl.addWidget(self.cb_impresora, 5, 1, 1, 4)
+        gl.addWidget(self.cb_impresora, 5, 1, 1, 3)
 
-        btn_refresh = QPushButton("↻")
+        btn_refresh = QPushButton("Actualizar")
         btn_refresh.setObjectName("secondary")
-        btn_refresh.setFixedWidth(32)
-        btn_refresh.setToolTip("Actualizar lista de impresoras")
+        btn_refresh.setToolTip("Actualizar lista de impresoras (locales y en red)")
         btn_refresh.clicked.connect(self._recargar_impresoras)
-        gl.addWidget(btn_refresh, 5, 5)
+        gl.addWidget(btn_refresh, 5, 4)
+
+        btn_add_ip = QPushButton("A?adir IP")
+        btn_add_ip.setObjectName("secondary")
+        btn_add_ip.setToolTip("Conectar por IP a un PC que comparte impresoras")
+        btn_add_ip.clicked.connect(self._agregar_impresora_por_ip)
+        gl.addWidget(btn_add_ip, 5, 5)
+
+        # -- Compartir impresoras en red -----------------------------------
+        line3 = QFrame()
+        line3.setFrameShape(QFrame.Shape.HLine)
+        line3.setStyleSheet("color:#eee")
+        gl.addWidget(line3, 6, 0, 1, 6)
+
+        self.chk_compartir_red = QCheckBox("Compartir mis impresoras en la red")
+        self.chk_compartir_red.setToolTip(
+            "Permite que otros PCs env?en PDFs a las impresoras de este equipo."
+        )
+        self.chk_compartir_red.toggled.connect(self._on_compartir_red_toggled)
+        gl.addWidget(self.chk_compartir_red, 7, 0, 1, 3)
+
+        gl.addWidget(QLabel("Clave compartida:"), 7, 3)
+        self.ed_clave_red = QLineEdit()
+        self.ed_clave_red.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_clave_red.setPlaceholderText("Obligatoria (misma en todos los PCs)")
+        self.ed_clave_red.editingFinished.connect(self._on_clave_red_changed)
+        gl.addWidget(self.ed_clave_red, 7, 4, 1, 2)
+
+        self.lbl_estado_red = QLabel("Red: no compartiendo")
+        self.lbl_estado_red.setStyleSheet("color:#888; font-size:11px;")
+        self.lbl_estado_red.setWordWrap(True)
+        gl.addWidget(self.lbl_estado_red, 8, 0, 1, 6)
 
         return grp
 
+
+
     def _recargar_impresoras(self):
-        """Recarga la lista de impresoras disponibles en el sistema."""
+        """Recarga la lista de impresoras disponibles (locales y en red)."""
         combo = getattr(self, "cb_impresora", None)
         if combo is None:
             return
 
-        # La opción predeterminada se guarda con datos vacíos; el resto, con el
-        # nombre real de la impresora. Así no dependemos del texto mostrado.
+        # La opción predeterminada se guarda con datos vacíos; local = nombre;
+        # remota = URI netprint://.
         seleccion = combo.currentData() if combo.count() else None
         if seleccion is None:
             seleccion = self.cfg.get("impresora", "")
 
         printers = get_printers()
         default_name = get_default_printer()
+        remotas = self._descubrir_impresoras_red()
 
         combo.blockSignals(True)
         try:
@@ -714,21 +762,177 @@ class MainWindow(QMainWindow):
             if default_name and default_name not in nombres:
                 combo.addItem(default_name, default_name)
 
+            if remotas:
+                combo.insertSeparator(combo.count())
+                for item in remotas:
+                    uri = str(item["uri"])
+                    label = str(item["label"])
+                    combo.addItem(label, uri)
+
+            # Si la selección guardada era remota y no apareció (PC apagado),
+            # mantenerla para no perder la configuración del usuario.
             idx = combo.findData(seleccion or "")
+            if idx < 0 and is_remote_printer(str(seleccion or "")):
+                try:
+                    info = decode_remote_printer(str(seleccion))
+                    label = format_remote_label(
+                        str(info["printer"]), str(info.get("pc_name") or ""), str(info["host"])
+                    ) + " [no detectada]"
+                    combo.addItem(label, seleccion)
+                    idx = combo.findData(seleccion)
+                except Exception:
+                    idx = -1
             combo.setCurrentIndex(idx if idx >= 0 else 0)
 
-            if nombres:
-                combo.setToolTip(
-                    "Selecciona la impresora a usar. '(Predeterminada)' usa la "
-                    "impresora por defecto de Windows."
-                )
+            if nombres or remotas:
+                combo.setToolTip("Selecciona una impresora local o una compartida en la red.")
             else:
-                combo.setToolTip(
-                    "No se encontraron impresoras instaladas en Windows. "
-                    "Pulsa el botón ↻ para volver a buscar."
-                )
+                combo.setToolTip("No se encontraron impresoras. Pulsa 'Actualizar' o 'Añadir IP'.")
         finally:
             combo.blockSignals(False)
+
+    def _clave_red(self) -> str:
+        red = self.cfg.get("red_impresion", {}) or {}
+        if hasattr(self, "ed_clave_red"):
+            texto = self.ed_clave_red.text().strip()
+            if texto:
+                return texto
+        cifrada = str(red.get("clave_cifrada") or "")
+        return desproteger(cifrada) if cifrada else ""
+
+    def _descubrir_impresoras_red(self) -> list[dict[str, str | int]]:
+        """Descubre impresoras remotas por UDP y por hosts manuales."""
+        secret = self._clave_red()
+        if not secret:
+            return []
+        red = self.cfg.get("red_impresion", {}) or {}
+        manual_host = str(red.get("host_manual") or "").strip()
+        servers: dict[tuple[str, int], dict[str, object]] = {}
+
+        # Descubrimiento automático.
+        try:
+            for srv in discover_servers(timeout=0.8):
+                host = str(srv.get("host") or "").strip()
+                port = int(srv.get("port") or DEFAULT_PORT)
+                if host:
+                    servers[(host, port)] = srv
+        except Exception:
+            pass
+
+        # Host manual (opcional).
+        if manual_host:
+            host = manual_host
+            port = DEFAULT_PORT
+            if ":" in manual_host:
+                h, p = manual_host.rsplit(":", 1)
+                if p.isdigit():
+                    host, port = h.strip(), int(p)
+            servers.setdefault((host, port), {"host": host, "port": port, "pc_name": host})
+
+        remotas: list[dict[str, str | int]] = []
+        for (host, port), srv in servers.items():
+            pc_name = str(srv.get("pc_name") or host)
+            try:
+                printers = fetch_remote_printers(host, port, secret, timeout=1.5)
+            except Exception:
+                continue
+            for printer in printers:
+                remotas.append(
+                    {
+                        "uri": encode_remote_printer(host, port, printer, pc_name),
+                        "label": format_remote_label(printer, pc_name, host),
+                        "host": host,
+                        "port": port,
+                        "printer": printer,
+                        "pc_name": pc_name,
+                    }
+                )
+        self._net_remote_cache = remotas
+        return remotas
+
+    def _agregar_impresora_por_ip(self):
+        from PyQt6.QtWidgets import QInputDialog
+
+        red = self.cfg.get("red_impresion", {}) or {}
+        actual = str(red.get("host_manual") or "")
+        host, ok = QInputDialog.getText(
+            self,
+            "Añadir impresora por IP",
+            "IP o nombre del PC (opcional :puerto):",
+            text=actual,
+        )
+        if not ok:
+            return
+        host = (host or "").strip()
+        # Guardar aunque esté vacío (permite borrar el host manual).
+        self.cfg.setdefault("red_impresion", {})
+        self.cfg["red_impresion"]["host_manual"] = host
+        self._guardar_cfg()
+        self._recargar_impresoras()
+        if host:
+            self.status_bar.showMessage(f"Host manual guardado: {host}")
+
+    def _on_clave_red_changed(self):
+        self._guardar_cfg()
+        # Si ya está compartiendo, reiniciar con la nueva clave.
+        if getattr(self, "chk_compartir_red", None) and self.chk_compartir_red.isChecked():
+            self._iniciar_comparticion_red(mostrar_errores=True)
+
+    def _on_compartir_red_toggled(self, checked: bool):
+        self._guardar_cfg()
+        if checked:
+            self._iniciar_comparticion_red(mostrar_errores=True)
+        else:
+            self._detener_comparticion_red()
+
+    def _iniciar_comparticion_red(self, mostrar_errores: bool = False):
+        secret = self._clave_red()
+        if not secret:
+            if mostrar_errores:
+                QMessageBox.warning(
+                    self,
+                    "Impresión en red",
+                    "Configura una clave compartida antes de compartir impresoras.",
+                )
+            if hasattr(self, "chk_compartir_red"):
+                self.chk_compartir_red.blockSignals(True)
+                self.chk_compartir_red.setChecked(False)
+                self.chk_compartir_red.blockSignals(False)
+            self._actualizar_estado_red(compartiendo=False)
+            self._guardar_cfg()
+            return
+        red = self.cfg.get("red_impresion", {}) or {}
+        port = int(red.get("puerto") or DEFAULT_PORT)
+        try:
+            pc_name, port = self._net_manager.start(secret=secret, port=port)
+            self._actualizar_estado_red(compartiendo=True, pc_name=pc_name, port=port)
+        except Exception as exc:
+            if mostrar_errores:
+                QMessageBox.critical(self, "Impresión en red", str(exc))
+            if hasattr(self, "chk_compartir_red"):
+                self.chk_compartir_red.blockSignals(True)
+                self.chk_compartir_red.setChecked(False)
+                self.chk_compartir_red.blockSignals(False)
+            self._actualizar_estado_red(compartiendo=False)
+            self._guardar_cfg()
+
+    def _detener_comparticion_red(self):
+        try:
+            self._net_manager.stop()
+        except Exception:
+            pass
+        self._actualizar_estado_red(compartiendo=False)
+
+    def _actualizar_estado_red(self, compartiendo: bool, pc_name: str = "", port: int = DEFAULT_PORT):
+        lbl = getattr(self, "lbl_estado_red", None)
+        if lbl is None:
+            return
+        if compartiendo:
+            lbl.setText(f"Red: compartiendo como '{pc_name}' (puerto {port}).")
+            lbl.setStyleSheet("color:#1E8035; font-size:11px;")
+        else:
+            lbl.setText("Red: no compartiendo")
+            lbl.setStyleSheet("color:#888; font-size:11px;")
 
     def _botones_frame(self):
         frm = QFrame()
@@ -1562,32 +1766,57 @@ class MainWindow(QMainWindow):
         fd, tmp = tempfile.mkstemp(suffix=".pdf")
         os.close(fd)
         ok = self._generar_y_guardar(etiquetas, tmp, abrir=False, silencioso=True)
-        if ok:
+        if not ok:
             try:
-                combo = getattr(self, "cb_impresora", None)
-                impresora_sel = (combo.currentData() or "") if combo else ""
-                impresora_sel = str(impresora_sel).strip()
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            return
+        try:
+            combo = getattr(self, "cb_impresora", None)
+            impresora_sel = (combo.currentData() or "") if combo else ""
+            impresora_sel = str(impresora_sel).strip()
+            total = len(etiquetas) * self.sb_copias.value()
 
-                QApplication.setOverrideCursor(
-                    Qt.CursorShape.WaitCursor
-                )
-                try:
-                    QApplication.processEvents()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                QApplication.processEvents()
+                if is_remote_printer(impresora_sel):
+                    secret = self._clave_red()
+                    if not secret:
+                        raise NetworkPrintError(
+                            "Configura la clave compartida para imprimir en una impresora de red."
+                        )
+                    # El PDF ya incluye las copias; enviamos copies=1 para no duplicar.
+                    send_remote_print(impresora_sel, secret, tmp, copies=1)
+                    info = decode_remote_printer(impresora_sel)
+                    nombre_imp = format_remote_label(
+                        str(info["printer"]), str(info.get("pc_name") or ""), str(info["host"])
+                    )
+                    self.status_bar.showMessage(
+                        f"Enviado a impresora remota [{nombre_imp}]: {total} páginas"
+                    )
+                else:
                     imprimir_pdf_windows(tmp, impresora=impresora_sel)
-                finally:
-                    QApplication.restoreOverrideCursor()
-
-                nombre_imp = (
-                    impresora_sel
-                    or get_default_printer()
-                    or "predeterminada"
-                )
-                self.status_bar.showMessage(
-                    f"✔  Enviado a impresora [{nombre_imp}]: "
-                    f"{len(etiquetas) * self.sb_copias.value()} páginas"
-                )
-            except Exception as ex:
-                QMessageBox.critical(self, "Error de impresión", str(ex))
+                    nombre_imp = impresora_sel or get_default_printer() or "predeterminada"
+                    self.status_bar.showMessage(
+                        f"Enviado a impresora [{nombre_imp}]: {total} páginas"
+                    )
+            finally:
+                QApplication.restoreOverrideCursor()
+        except NetworkPrintError as ex:
+            QMessageBox.critical(self, "Error de impresión en red", str(ex))
+            self.status_bar.showMessage("Error de impresión en red.")
+        except Exception as ex:
+            QMessageBox.critical(self, "Error de impresión", str(ex))
+            self.status_bar.showMessage("Error de impresión.")
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
 
     def _generar_y_guardar(
         self, etiquetas, ruta, abrir=False, silencioso=False
@@ -1673,6 +1902,31 @@ class MainWindow(QMainWindow):
             idx_imp = self.cb_impresora.findData(impresora_guardada)
             if idx_imp >= 0:
                 self.cb_impresora.setCurrentIndex(idx_imp)
+            elif is_remote_printer(impresora_guardada):
+                # Mantener selección remota aunque no se detecte ahora.
+                try:
+                    info = decode_remote_printer(impresora_guardada)
+                    label = format_remote_label(
+                        str(info["printer"]), str(info.get("pc_name") or ""), str(info["host"])
+                    ) + " [no detectada]"
+                    self.cb_impresora.addItem(label, impresora_guardada)
+                    self.cb_impresora.setCurrentIndex(self.cb_impresora.count() - 1)
+                except Exception:
+                    pass
+
+        # Red de impresión
+        red = cfg.get("red_impresion", {}) or {}
+        if hasattr(self, "ed_clave_red"):
+            clave = desproteger(str(red.get("clave_cifrada") or ""))
+            self.ed_clave_red.setText(clave)
+        if hasattr(self, "chk_compartir_red"):
+            self.chk_compartir_red.blockSignals(True)
+            self.chk_compartir_red.setChecked(bool(red.get("compartir", False)))
+            self.chk_compartir_red.blockSignals(False)
+        if bool(red.get("compartir", False)):
+            self._iniciar_comparticion_red(mostrar_errores=False)
+        else:
+            self._actualizar_estado_red(compartiendo=False)
 
         # Restaurar secciones visibles sin disparar los manejadores.
         for accion, clave in (
@@ -1705,6 +1959,15 @@ class MainWindow(QMainWindow):
         elif not odoo_guardar.get("guardar_password"):
             odoo_guardar.pop("password_cifrada", None)
 
+        red_prev = dict(self.cfg.get("red_impresion", {}) or {})
+        clave_red = self.ed_clave_red.text().strip() if hasattr(self, "ed_clave_red") else ""
+        red_guardar = {
+            "compartir": bool(self.chk_compartir_red.isChecked()) if hasattr(self, "chk_compartir_red") else False,
+            "puerto": int(red_prev.get("puerto") or DEFAULT_PORT),
+            "clave_cifrada": proteger(clave_red) if clave_red else "",
+            "host_manual": str(red_prev.get("host_manual") or "").strip(),
+        }
+
         cfg = {
             "fuente": self.cb_fuente.currentText(),
             "tam_linea1": self.sb_tam1.value(),
@@ -1722,8 +1985,10 @@ class MainWindow(QMainWindow):
             "impresora": impresora_sel,
             "serie": {k: v.text() for k, v in self._serie_vars.items()},
             "odoo": odoo_guardar,
+            "red_impresion": red_guardar,
         }
         guardar_cfg(cfg)
+        self.cfg = cfg
 
     # ── Actualizaciones ───────────────────────────────────────────────────────
     def _comprobar_actualizacion(self, forzar=False):
@@ -1977,3 +2242,14 @@ class MainWindow(QMainWindow):
                 "Error",
                 f"No se pudo preparar la actualización:\n{ex}",
             )
+
+
+    def closeEvent(self, event):
+        try:
+            self._guardar_cfg()
+        finally:
+            try:
+                self._detener_comparticion_red()
+            except Exception:
+                pass
+            super().closeEvent(event)
