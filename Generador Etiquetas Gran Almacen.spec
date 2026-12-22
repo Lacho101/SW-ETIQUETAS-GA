@@ -1,15 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_submodules
 
 # ReportLab carga los módulos de códigos de barra de forma dinámica.
 hiddenimports = collect_submodules('reportlab.graphics.barcode')
 
 
+# Incluir SumatraPDF.exe si está en la carpeta del proyecto (para imprimir en red).
+_datas = [('icono.ico', '.'), ('carga.png', '.')]
+if os.path.exists('SumatraPDF.exe'):
+    _datas.append(('SumatraPDF.exe', '.'))
+
 a = Analysis(
     ['ETIQUETAS GA.PY'],
     pathex=[],
     binaries=[],
-    datas=[('icono.ico', '.'), ('carga.png', '.')],
+    datas=_datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

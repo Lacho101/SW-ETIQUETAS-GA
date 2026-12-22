@@ -306,7 +306,6 @@ class NetworkPrintServer(ThreadingHTTPServer):
         pdf_bytes = job["pdf_bytes"]
         tmp_path = ""
         try:
-            import tempfile
             fd, tmp_path = tempfile.mkstemp(prefix="ga_netprint_", suffix=".pdf")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(pdf_bytes)
