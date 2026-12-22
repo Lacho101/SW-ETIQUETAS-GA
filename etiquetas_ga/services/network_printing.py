@@ -112,11 +112,9 @@ def _run_sumatra_print(pdf_path: str, printer: str, copies: int = 1) -> None:
     for _ in range(copies):
         cmd = [
             sumatra,
+            "-silent",
             "-print-to",
             printer,
-            "-print-settings",
-            "noscale",
-            "-silent",
             "-exit-when-done",
             pdf_path,
         ]
@@ -445,6 +443,20 @@ class NetworkPrintManager:
         self.port = None
 
 
+def _local_broadcast_addresses() -> list[str]:
+    addrs = {"255.255.255.255"}
+    try:
+        host = socket.gethostname()
+        _name, _aliases, ips = socket.gethostbyname_ex(host)
+        for ip in ips:
+            parts = ip.split(".")
+            if len(parts) == 4:
+                addrs.add(".".join(parts[:3] + ["255"]))
+    except Exception:
+        pass
+    return list(addrs)
+
+
 def discover_servers(timeout: float = 1.5, discovery_port: int = DISCOVERY_PORT) -> list[dict[str, object]]:
     """Busca servidores por broadcast UDP. Devuelve lista de {host, port, pc_name}."""
     found: dict[tuple[str, int], dict[str, object]] = {}
@@ -452,10 +464,13 @@ def discover_servers(timeout: float = 1.5, discovery_port: int = DISCOVERY_PORT)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.settimeout(0.3)
-        try:
-            sock.sendto(DISCOVERY_REQUEST, ("255.255.255.255", discovery_port))
-        except Exception:
-            # Algunos entornos no permiten broadcast global; intentamos local.
+        targets = [(addr, discovery_port) for addr in _local_broadcast_addresses()]
+        for target in targets:
+            try:
+                sock.sendto(DISCOVERY_REQUEST, target)
+            except Exception:
+                continue
+        if not targets:
             try:
                 sock.sendto(DISCOVERY_REQUEST, ("127.0.0.1", discovery_port))
             except Exception:
