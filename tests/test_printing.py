@@ -160,6 +160,21 @@ def test_imprimir_no_reintenta_si_ya_se_envio_parte_del_trabajo(
     assert usado == []
 
 
+def test_sumatra_desactiva_la_rotacion_automatica(monkeypatch):
+    comandos = []
+    monkeypatch.setattr(printing.os.path, "exists", lambda _p: True)
+    monkeypatch.setattr(
+        printing.subprocess, "Popen", lambda cmd, **_kw: comandos.append(cmd)
+    )
+
+    printing._imprimir_sumatra("etiquetas.pdf", "Etiquetas")
+
+    assert len(comandos) == 1
+    assert comandos[0][comandos[0].index("-print-settings") + 1] == (
+        "disable-auto-rotation,shrink"
+    )
+
+
 def test_imprimir_informa_el_error_final(monkeypatch, tmp_path):
     pdf = tmp_path / "etiquetas.pdf"
     pdf.write_bytes(b"%PDF-1.4")

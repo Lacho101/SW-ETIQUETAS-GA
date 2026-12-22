@@ -510,7 +510,9 @@ def _imprimir_sumatra(ruta: str, impresora: str) -> bool:
             "-print-to",
             impresora,
             "-print-settings",
-            "fit",
+            # El PDF de etiqueta es apaisado (51,20 x 25,00 mm): sin esto
+            # SumatraPDF lo rota 90° para ajustarlo a papel vertical.
+            "disable-auto-rotation,shrink",
             "-silent",
             ruta,
         ],

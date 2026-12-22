@@ -1,7 +1,8 @@
 """Impresión en red local (cliente/servidor) para etiquetas.
 
 Usa solo librería estándar. El servidor expone un endpoint HTTP simple que
-acepta un PDF y lo imprime con SumatraPDF. El descubrimiento se hace por
+acepta un PDF y lo imprime con el mismo motor GDI que la impresión local
+(SumatraPDF como respaldo sin auto-rotación). El descubrimiento se hace por
 broadcast UDP.
 """
 
@@ -23,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 from urllib.parse import quote, unquote, urlparse
 
-from .printing import get_printers
+from .printing import _ErrorImpresion, _imprimir_gdi, get_printers
 
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
@@ -101,6 +102,35 @@ def _find_sumatra() -> str | None:
     return None
 
 
+def _imprimir_en_servidor(pdf_path: str, printer: str, copies: int = 1) -> None:
+    """Imprime en el PC servidor con la misma orientación que en el PC local.
+
+    La impresión local usa GDI directo sobre la configuración de la impresora
+    (tamaño y orientación de la etiqueta). SumatraPDF rota por defecto las
+    páginas apaisadas 90°, por eso se usa GDI primero y SumatraPDF solo como
+    respaldo con ``disable-auto-rotation``.
+    """
+    copies = max(1, int(copies or 1))
+    try:
+        for _ in range(copies):
+            _imprimir_gdi(pdf_path, printer)
+        return
+    except _ErrorImpresion as exc:
+        if not exc.reintentable:
+            # Ya se envió parte del trabajo: reintentar duplicaría etiquetas.
+            raise NetworkPrintError(f"No se pudo imprimir: {exc}") from exc
+        detalle = str(exc)
+    except Exception as exc:
+        detalle = str(exc)
+
+    try:
+        _run_sumatra_print(pdf_path, printer, copies=copies)
+    except NetworkPrintError as exc:
+        raise NetworkPrintError(
+            f"No se pudo imprimir en «{printer}» ({detalle}). Respaldo SumatraPDF: {exc}"
+        ) from exc
+
+
 def _run_sumatra_print(pdf_path: str, printer: str, copies: int = 1) -> None:
     sumatra = _find_sumatra()
     if not sumatra:
@@ -115,6 +145,10 @@ def _run_sumatra_print(pdf_path: str, printer: str, copies: int = 1) -> None:
             "-silent",
             "-print-to",
             printer,
+            "-print-settings",
+            # La etiqueta es apaisada (51,20 x 25,00 mm); sin esto SumatraPDF
+            # la gira 90° para ajustarla a una hoja vertical.
+            "disable-auto-rotation,shrink",
             "-exit-when-done",
             pdf_path,
         ]
@@ -307,7 +341,7 @@ class NetworkPrintServer(ThreadingHTTPServer):
             fd, tmp_path = tempfile.mkstemp(prefix="ga_netprint_", suffix=".pdf")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(pdf_bytes)
-            _run_sumatra_print(tmp_path, printer, copies=copies)
+            _imprimir_en_servidor(tmp_path, printer, copies=copies)
         finally:
             if tmp_path:
                 try:
