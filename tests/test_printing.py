@@ -1,4 +1,9 @@
+import ctypes
+import sys
+from types import SimpleNamespace
+
 import pytest
+from PIL import Image
 
 from etiquetas_ga.services import printing
 
@@ -158,6 +163,114 @@ def test_imprimir_no_reintenta_si_ya_se_envio_parte_del_trabajo(
         printing.imprimir_pdf_windows(str(pdf))
 
     assert usado == []
+
+
+def test_blanco_negro_elimina_grises_antialiased():
+    imagen = Image.new("RGB", (3, 1))
+    imagen.putpixel((0, 0), (0, 0, 0))
+    imagen.putpixel((1, 0), (128, 128, 128))
+    imagen.putpixel((2, 0), (255, 255, 255))
+
+    resultado = printing._blanco_negro(imagen)
+
+    assert set(resultado.tobytes()) == {0, 255}
+
+
+def test_imprimir_gdi_envia_barras_binarizadas_sin_tramado(monkeypatch, tmp_path):
+    pdf = tmp_path / "etiquetas.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    metodos = []
+
+    class _Fn:
+        def __init__(self, fn):
+            self.fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.fn(*args)
+
+    class GdiFalso:
+        def __init__(self):
+            for nombre in (
+                "CreateDCW", "GetDeviceCaps", "StartDocW", "StartPage",
+                "EndPage", "EndDoc", "AbortDoc", "DeleteDC",
+                "SetStretchBltMode", "StretchDIBits",
+            ):
+                setattr(self, nombre, _Fn(getattr(self, nombre)))
+
+        def CreateDCW(self, *_args):
+            return 1
+
+        def AbortDoc(self, *_args):
+            return 1
+
+        def DeleteDC(self, *_args):
+            return 1
+
+        def GetDeviceCaps(self, _hdc, cap):
+            return {88: 203, 90: 203, 8: 409, 10: 200}[cap]
+
+        def StartDocW(self, *_args):
+            return 1
+
+        def StartPage(self, *_args):
+            return 1
+
+        def EndPage(self, *_args):
+            return 1
+
+        def EndDoc(self, *_args):
+            return 1
+
+        def SetStretchBltMode(self, _hdc, modo):
+            metodos.append(modo)
+            return 1
+
+        def StretchDIBits(
+            self,
+            _hdc, _x, _y, _dw, _dh, _sx, _sy, sw, sh, datos,
+            _info, _usage, _rop,
+        ):
+            buffer = ctypes.string_at(datos, sw * sh * 4)
+            metodos.append(set(buffer))
+            return 1
+
+    class _Bitmap:
+        def to_pil(self):
+            return Image.new("RGB", (409, 200), (150, 150, 150))
+
+        def close(self):
+            pass
+
+    class _Pagina:
+        def render(self, scale):
+            return _Bitmap()
+
+        def close(self):
+            pass
+
+    class _Doc:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _idx):
+            return _Pagina()
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pypdfium2",
+        SimpleNamespace(PdfDocument=lambda _ruta: _Doc()),
+    )
+    monkeypatch.setattr(printing.ctypes, "WinDLL", lambda *_a, **_k: GdiFalso())
+
+    printing._imprimir_gdi(str(pdf), "Etiquetas")
+
+    assert metodos[0] == printing._COLORONCOLOR
+    assert metodos[1].issubset({0, 255})
 
 
 def test_sumatra_desactiva_la_rotacion_automatica(monkeypatch):

@@ -2,7 +2,14 @@ from reportlab.lib.units import mm
 
 from etiquetas_ga.constants import LABEL_W
 from etiquetas_ga.core.models import Etiqueta
-from etiquetas_ga.services.pdf import calcular_x_precio, generar_pdf
+from etiquetas_ga.services.pdf import (
+    BAR_MIN_PT,
+    QUIET_MODULOS,
+    _ancho_code128_modulos,
+    _code128,
+    calcular_x_precio,
+    generar_pdf,
+)
 
 
 class CanvasFalso:
@@ -102,3 +109,17 @@ def test_precio_largo_no_se_sale_del_margen_de_impresion():
 
     assert x + ancho / 2 <= LABEL_W - 2.5 * mm + 1e-6
     assert x - ancho / 2 >= 2.5 * mm - 1e-6
+
+
+def test_code128_usa_modulos_anchos_y_zona_de_silencio_estandar():
+    cod = "GA-2026-0001"
+    h_bc = 15 * mm
+    avail_w = LABEL_W - 0.8 * mm
+    modulos = _ancho_code128_modulos(cod, h_bc)
+    bar_w = avail_w / (modulos + 2 * QUIET_MODULOS)
+
+    bc = _code128(cod, h_bc, bar_w, QUIET_MODULOS)
+
+    assert bar_w >= BAR_MIN_PT  # ~2 px a 203 dpi
+    assert bc.width <= avail_w + 1e-6
+    assert abs(bc.lquiet - bar_w * QUIET_MODULOS) < 1e-6

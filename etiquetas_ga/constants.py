@@ -11,7 +11,7 @@ LABEL_W = LABEL_W_MM * mm
 LABEL_H = LABEL_H_MM * mm
 
 # â”€â”€ VersiÃ³n y actualizaciones â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-VERSION = "4.0.2"
+VERSION = "4.0.3"
 GITHUB_REPO = "Lacho101/SW-ETIQUETAS-GA"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

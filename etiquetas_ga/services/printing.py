@@ -24,7 +24,7 @@ _LOGPIXELSY = 90
 _HORZRES = 8
 _VERTRES = 10
 _SRCCOPY = 0x00CC0020
-_HALFTONE = 4
+_COLORONCOLOR = 3  # sin tramado: conserva bordes negros/blancos nítidos
 _DIB_RGB_COLORS = 0
 _MAX_DPI_RENDER = 300
 
@@ -345,7 +345,7 @@ def _imprimir_gdi(ruta: str, impresora: str, salida: str | None = None) -> None:
                 try:
                     bitmap = pagina.render(scale=dpi_render / 72)
                     try:
-                        imagen = bitmap.to_pil().convert("RGB")
+                        imagen = _blanco_negro(bitmap.to_pil())
                         # BGRX es el orden que espera un DIB de 32 bits.
                         datos = imagen.tobytes("raw", "BGRX")
                         ancho = imagen.width
@@ -366,7 +366,7 @@ def _imprimir_gdi(ruta: str, impresora: str, salida: str | None = None) -> None:
                         _mensaje_error("No se pudo iniciar la página")
                     )
                 try:
-                    gdi32.SetStretchBltMode(hdc, _HALFTONE)
+                    gdi32.SetStretchBltMode(hdc, _COLORONCOLOR)
                     _stretch_dib(
                         gdi32, hdc, x, y, dest_w, dest_h, ancho, alto, datos
                     )
@@ -390,6 +390,18 @@ def _imprimir_gdi(ruta: str, impresora: str, salida: str | None = None) -> None:
                 doc.close()
         finally:
             gdi32.DeleteDC(hdc)
+
+
+def _blanco_negro(imagen):
+    """Convierte la página a blanco/negro puro antes de enviarla a GDI.
+
+    Las impresoras térmicas de etiquetas son de 1 bit: si reciben los grises
+    del antialiasing del PDF, el driver aplica tramado y los módulos finos del
+    código de barras se ensanchan o se cierran (un «-» puede llegar a leerse
+    como «'» / «´»). Binarizar mantiene las barras y espacios exactos.
+    """
+    gris = imagen.convert("L")
+    return gris.point(lambda p: 0 if p < 160 else 255).convert("RGB")
 
 
 def _calcular_destino(

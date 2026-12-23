@@ -95,9 +95,31 @@ def _partir_lineas(canvas, texto: str, fuente: str, tam: int, max_w: float, max_
                 ultimo = ultimo[:-1].rstrip()
             lineas[-1] = (ultimo + "..") if ultimo else ".."
     return lineas[:max_lineas]
+# Código de barras legible en impresoras térmicas de 203 dpi: módulo mínimo
+# de ~2 píxeles y zonas de silencio de 10 módulos (mínimo de la norma Code128).
+BAR_MIN_PT = 0.72
+QUIET_MODULOS = 10
+QUIET_MODULOS_REDUCIDOS = 6
 # Margen extra para el precio: el borde derecho de la etiqueta suele caer en el
 # área no imprimible. Solo afecta a la posición horizontal del precio.
 MARGEN_IMPRESION_PRECIO = 2.5 * mm
+
+
+def _code128(cod: str, h_bc: float, bar_w: float, quiet_mod: int) -> code128.Code128:
+    lq = rq = bar_w * quiet_mod
+    return code128.Code128(
+        cod,
+        barHeight=h_bc,
+        barWidth=bar_w,
+        lquiet=lq,
+        rquiet=rq,
+        quiet=quiet_mod > 0,
+    )
+
+
+def _ancho_code128_modulos(cod: str, h_bc: float) -> float:
+    """Devuelve el ancho del símbolo en módulos (sin zonas de silencio)."""
+    return _code128(cod, h_bc, 1.0, 0).width
 
 
 def calcular_x_precio(
@@ -211,20 +233,18 @@ def _dibujar(
     if has_cod:
         try:
             avail_w = LABEL_W - 2 * margen_h
-            quiet = 1 if all_on else 2
-            bc = code128.Code128(cod, barHeight=h_bc, barWidth=0.9, quietZone=quiet)
-            lq, rq = bc.lquiet, bc.rquiet
-            quiet_total = (lq + rq) if bc.quiet else 0
-            bars_w = bc.width - quiet_total
-            available = max(10, avail_w - quiet_total)
-            bar_w = (available / bars_w) if bars_w > 0 else 0.9
-            # Mas grande = mejor lectura; limitar por si desborda por redondeo.
-            bar_w = max(0.5, min(1.8, bar_w))
-            bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=quiet)
+            modulos = max(1.0, _ancho_code128_modulos(cod, h_bc))
+            quiet_mod = QUIET_MODULOS
+            bar_w = avail_w / (modulos + 2 * quiet_mod)
+            if bar_w < BAR_MIN_PT:
+                # Antes de reducir el módulo, aprovechar el espacio de silencio.
+                quiet_mod = QUIET_MODULOS_REDUCIDOS
+                bar_w = max(BAR_MIN_PT, avail_w / (modulos + 2 * quiet_mod))
+            bar_w = min(1.8, bar_w)
+            bc = _code128(cod, h_bc, bar_w, quiet_mod)
             if bc.width > avail_w and bc.width > 0:
-                scale = avail_w / bc.width
-                bar_w = max(0.4, bar_w * scale)
-                bc = code128.Code128(cod, barHeight=h_bc, barWidth=bar_w, quietZone=quiet)
+                bar_w *= avail_w / bc.width
+                bc = _code128(cod, h_bc, bar_w, quiet_mod)
             bc.drawOn(canvas, cx - bc.width / 2.0, cursor - h_bc)
             canvas.setFont(normal, max(5, tam1 - 1))
             canvas.setFillColor(colors.HexColor("#333333"))
