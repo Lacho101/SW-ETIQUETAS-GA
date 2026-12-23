@@ -4,7 +4,7 @@ Aplicación de escritorio (PyQt6) para generar e imprimir etiquetas de ubicació
 de **51,20 × 25,00 mm (EVA58)** desde datos manuales, por serie, desde Excel o
 desde las recepciones de **Odoo 18**.
 
-La versión actual es la **4.0.3** y mantiene el mismo ejecutable, la misma
+La versión actual es la **4.1.2** y mantiene el mismo ejecutable, la misma
 configuración y el flujo de actualización por GitHub Releases de versiones
 anteriores.
 
